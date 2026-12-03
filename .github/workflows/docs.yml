@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   docs:
-    uses: gold-standard-phantoms/github-actions/.github/workflows/deploy-docs.yml@v0.6.0
+    uses: gold-standard-phantoms/github-actions/.github/workflows/deploy-docs.yml@v0.6.1
     with:
       project: qmri
       python_version: "3.13"
@@ -31,7 +31,7 @@ jobs:
 
   pages:
     if: github.ref == 'refs/heads/main'
-    uses: gold-standard-phantoms/github-actions/.github/workflows/deploy-pages.yml@v0.6.0
+    uses: gold-standard-phantoms/github-actions/.github/workflows/deploy-pages.yml@v0.6.1
     permissions:
       contents: read
       pages: write
