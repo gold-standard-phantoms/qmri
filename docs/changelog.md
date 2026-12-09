@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Relaxometry**: variable flip angle (VFA / DESPOT1) T1 mapping, `t1.signal_vfa` and
   `t1.fit_vfa` (non-linear least squares from a linear DESPOT1 start, or linear only), with
-  optional B1 (relative transmit field) correction as a scalar or a map; `t1.fit(method="vfa")`.
+  optional B1 (relative transmit field) correction as a scalar or a map; `t1.fit(method="vfa")`;
+  `t1.optimal_flip_angles` (Deoni et al. 2003 two-angle optimum).
+- **CLI**: `qmri relaxometry t1 --method vfa --fa ... --tr ...` with optional `--b1` map and `--b1-scale`.
 
 ## [0.1.0] - Unreleased
 

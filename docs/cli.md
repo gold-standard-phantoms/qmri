@@ -100,26 +100,30 @@ qmri -v diffusion adc dwi.nii.gz bvalues.txt -o adc.nii.gz
 
 ### `qmri relaxometry t1`
 
-Fit T1 relaxation time from inversion recovery (IR) or variable TR (VTR) data.
+Fit T1 relaxation time from inversion recovery (IR), variable TR (VTR) or variable flip angle (VFA) data.
 
 ```bash
 qmri relaxometry t1 INPUT_NIFTI --ti "TIMES" -o OUTPUT [OPTIONS]
+qmri relaxometry t1 INPUT_NIFTI --method vfa --fa "ANGLES" --tr TR -o OUTPUT [OPTIONS]
 ```
 
 #### Arguments
 
 | Argument | Description |
 |----------|-------------|
-| `INPUT_NIFTI` | Path to the 4D NIfTI file with multiple TI or TR volumes |
+| `INPUT_NIFTI` | Path to the 4D NIfTI file with multiple TI, TR or flip angle volumes |
 
 #### Options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--ti` | STRING | *Required* | Inversion times in ms (comma/space separated) |
+| `--ti` | STRING | None | Inversion times (IR) or repetition times (VTR) in ms, comma/space separated; required for `ir`, `ir_classical`, `vtr` |
+| `--fa` | STRING | None | Nominal flip angles in degrees, comma/space separated; required for `vfa` |
 | `-o`, `--output` | PATH | *Required* | Output path for the T1 map (NIfTI format) |
-| `--method` | `ir` / `ir_classical` / `vtr` | `ir` | Fitting method |
-| `--tr` | FLOAT | None | Repetition time in milliseconds (required for IR methods) |
+| `--method` | `ir` / `ir_classical` / `vtr` / `vfa` | `ir` | Fitting method |
+| `--tr` | FLOAT | None | Repetition time in milliseconds (required for `ir`, `ir_classical`, `vfa`) |
+| `--b1` | PATH | None | `vfa` only: B1 map (NIfTI, input grid) of achieved / nominal flip angle |
+| `--b1-scale` | FLOAT | 1.0 | Multiply the B1 map by this (e.g. `0.01` for a map in percent) |
 | `--mask` | PATH | None | Optional mask file (NIfTI) |
 | `--max-t1` | FLOAT | 20000.0 | Maximum valid T1 value in milliseconds |
 | `--save-s0` / `--no-save-s0` | FLAG | False | Also save the S0 (signal amplitude) map |
@@ -129,6 +133,7 @@ qmri relaxometry t1 INPUT_NIFTI --ti "TIMES" -o OUTPUT [OPTIONS]
 - **ir**: Inversion recovery with general model (accounts for finite TR)
 - **ir_classical**: Classical IR model assuming TR >> T1
 - **vtr**: Variable TR method for spoiled gradient echo sequences
+- **vfa**: Variable flip angle (DESPOT1) for spoiled gradient echo at fixed TR; non-linear fit from a linear DESPOT1 start. Without `--b1`, T1 is biased by the square of the flip-angle error, and incomplete RF spoiling adds a further bias (see [Relaxometry equations](equations/relaxometry.md)), so treat the result as an apparent T1
 
 #### Output
 
@@ -148,6 +153,10 @@ qmri relaxometry t1 ir_data.nii.gz --ti "100,500,1000,2000" \
 # T1 mapping with variable TR method
 qmri relaxometry t1 vtr_data.nii.gz --ti "500,1000,2000,4000" \
     --method vtr -o t1.nii.gz
+
+# T1 mapping with variable flip angle, B1 map stored in percent
+qmri relaxometry t1 vfa_data.nii.gz --method vfa --fa "2,5,10,16" \
+    --tr 25 --b1 b1_percent.nii.gz --b1-scale 0.01 -o t1.nii.gz
 ```
 
 ---

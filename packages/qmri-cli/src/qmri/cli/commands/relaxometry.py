@@ -41,8 +41,16 @@ def relaxometry() -> None:
     "--ti",
     "ti_values",
     type=str,
-    required=True,
-    help="Inversion times in ms (comma/space separated).",
+    default=None,
+    help="Inversion times (IR) or repetition times (VTR) in ms, comma/space "
+    "separated. Required for ir, ir_classical and vtr.",
+)
+@click.option(
+    "--fa",
+    "fa_values",
+    type=str,
+    default=None,
+    help="Nominal flip angles in degrees, comma/space separated. Required for vfa.",
 )
 @click.option(
     "-o",
@@ -53,15 +61,29 @@ def relaxometry() -> None:
 )
 @click.option(
     "--method",
-    type=click.Choice(["ir", "ir_classical", "vtr"], case_sensitive=False),
+    type=click.Choice(["ir", "ir_classical", "vtr", "vfa"], case_sensitive=False),
     default="ir",
-    help="Fitting method: ir, ir_classical, or vtr (default: ir).",
+    help="Fitting method: ir, ir_classical, vtr or vfa (default: ir).",
 )
 @click.option(
     "--tr",
     type=float,
     default=None,
-    help="Repetition time in milliseconds (required for IR methods).",
+    help="Repetition time in milliseconds (required for ir, ir_classical and vfa).",
+)
+@click.option(
+    "--b1",
+    "b1_path",
+    type=click.Path(exists=True),
+    default=None,
+    help="vfa only: B1 map (NIfTI, same grid as the input) of achieved / nominal "
+    "flip angle; use --b1-scale for maps stored in other units.",
+)
+@click.option(
+    "--b1-scale",
+    type=float,
+    default=1.0,
+    help="Multiply the --b1 map by this factor (e.g. 0.01 for a map in percent).",
 )
 @click.option(
     "--mask",
@@ -85,20 +107,28 @@ def relaxometry() -> None:
 def t1(
     ctx: click.Context,
     input_nifti: str,
-    ti_values: str,
+    ti_values: str | None,
+    fa_values: str | None,
     output: str,
     method: str,
     tr: float | None,
+    b1_path: str | None,
+    b1_scale: float,
     mask: str | None,
     max_t1: float,
     save_s0: bool,
 ) -> None:
-    r"""Fit T1 relaxation time from inversion recovery or VTR data.
+    r"""Fit T1 relaxation time from inversion recovery, VTR or VFA data.
 
-    INPUT_NIFTI is the path to the 4D NIfTI file with multiple TI or TR volumes.
+    INPUT_NIFTI is the path to the 4D NIfTI file with multiple TI, TR or flip
+    angle volumes.
 
     The --ti option specifies inversion times (for IR methods) or repetition
-    times (for VTR method) in milliseconds.
+    times (for VTR method) in milliseconds. The vfa method (spoiled gradient
+    echo at variable flip angle, DESPOT1) takes nominal flip angles in degrees
+    from --fa, a single --tr, and optionally a B1 map (--b1). Without a B1 map
+    VFA T1 is biased by the square of the flip-angle error, and incomplete RF
+    spoiling biases it further: treat it as an apparent T1.
 
     The output T1 map will be in units of milliseconds.
 
@@ -115,21 +145,43 @@ def t1(
         # T1 mapping with variable TR method
         qmri relaxometry t1 vtr_data.nii.gz --ti "500,1000,2000,4000" \
             --method vtr -o t1.nii.gz
+
+        # T1 mapping with variable flip angle (DESPOT1), B1 map in percent
+        qmri relaxometry t1 vfa_data.nii.gz --method vfa --fa "2,5,10,16" \
+            --tr 25 --b1 b1_percent.nii.gz --b1-scale 0.01 -o t1.nii.gz
     """
     from qmri.io import get_affine, load_nifti, save_nifti
     from qmri.relaxometry import t1 as t1_module
 
     verbose: bool = ctx.obj.get("verbose", False) if ctx.obj else False
 
-    # Parse TI values (input is in ms, convert to seconds for fitting)
-    ti_list = parse_values_string(ti_values)
-    ti_array = np.array(ti_list, dtype=np.float64) / 1000.0  # ms -> s
+    fitting_method: Literal["ir", "ir_classical", "vtr", "vfa"] = method.lower()  # type: ignore[assignment]
 
-    # Validate TR requirement for IR methods
-    fitting_method: Literal["ir", "ir_classical", "vtr"] = method.lower()  # type: ignore[assignment]
-    if fitting_method in ("ir", "ir_classical") and tr is None:
+    # Validate the per-method options
+    if fitting_method == "vfa":
+        if fa_values is None:
+            msg = "--fa (flip angles in degrees) is required for method 'vfa'"
+            raise click.UsageError(msg)
+        if ti_values is not None:
+            msg = "--ti does not apply to method 'vfa'; give flip angles with --fa"
+            raise click.UsageError(msg)
+    else:
+        if ti_values is None:
+            msg = f"--ti is required for method '{method}'"
+            raise click.UsageError(msg)
+        if fa_values is not None or b1_path is not None:
+            msg = "--fa and --b1 apply only to method 'vfa'"
+            raise click.UsageError(msg)
+    if fitting_method in ("ir", "ir_classical", "vfa") and tr is None:
         msg = f"--tr is required for method '{method}'"
         raise click.UsageError(msg)
+
+    # Time points in seconds (TI/TR) or flip angles in degrees (VFA)
+    if fitting_method == "vfa":
+        ti_array = np.array(parse_values_string(fa_values or ""), dtype=np.float64)
+    else:
+        ti_array = np.array(parse_values_string(ti_values or ""), dtype=np.float64)
+        ti_array = ti_array / 1000.0  # ms -> s
 
     # Convert TR to seconds
     tr_seconds: float | None = tr / 1000.0 if tr is not None else None
@@ -138,7 +190,8 @@ def t1(
     max_t1_seconds = max_t1 / 1000.0
 
     if verbose:
-        console.print(f"[dim]Inversion times (s): {ti_array}[/]")
+        label = "Flip angles (deg)" if fitting_method == "vfa" else "Time points (s)"
+        console.print(f"[dim]{label}: {ti_array}[/]")
         if tr_seconds:
             console.print(f"[dim]TR: {tr_seconds} s[/]")
 
@@ -171,20 +224,45 @@ def t1(
         mask_data_raw, _ = load_nifti(mask_path)
         mask_data = mask_data_raw > 0
 
+    # Load B1 map if provided (vfa only)
+    b1_data: np.ndarray[tuple[int, ...], np.dtype[np.float64]] | float = 1.0
+    if b1_path:
+        b1_file = validate_input_file(b1_path, extensions=(".nii", ".nii.gz"))
+        b1_raw, _ = load_nifti(b1_file)
+        if b1_raw.shape != data.shape[:-1]:
+            msg = (
+                f"B1 map shape {b1_raw.shape} does not match the spatial shape "
+                f"{data.shape[:-1]} of the input"
+            )
+            raise ValueError(msg)
+        b1_data = b1_raw.astype(np.float64) * b1_scale
+
     # Fit T1
     console.print(f"[bold]Fitting T1 using {fitting_method.upper()} method...[/]")
 
     with create_progress("Fitting T1") as progress:
         task = progress.add_task("Processing...", total=None)
 
-        result = t1_module.fit(
-            signal=data.astype(np.float64),
-            time_points=ti_array,
-            method=fitting_method,
-            repetition_times=tr_seconds,
-            mask=mask_data,
-            max_t1=max_t1_seconds,
-        )
+        result: t1_module.T1IRResult | t1_module.T1VTRResult | t1_module.T1VFAResult
+        if fitting_method == "vfa":
+            assert tr_seconds is not None
+            result = t1_module.fit_vfa(
+                data.astype(np.float64),
+                ti_array,
+                tr_seconds,
+                b1=b1_data,
+                mask=mask_data,
+                max_t1=max_t1_seconds,
+            )
+        else:
+            result = t1_module.fit(
+                signal=data.astype(np.float64),
+                time_points=ti_array,
+                method=fitting_method,
+                repetition_times=tr_seconds,
+                mask=mask_data,
+                max_t1=max_t1_seconds,
+            )
 
         progress.update(task, completed=True)
 
@@ -198,7 +276,12 @@ def t1(
     if save_s0:
         stem = output_path.stem.replace(".nii", "")
         s0_path = output_path.with_name(stem + "_s0.nii.gz")
-        s0_data = result.s0 if hasattr(result, "s0") else result.m
+        if isinstance(result, t1_module.T1VFAResult):
+            s0_data = result.m0
+        elif isinstance(result, t1_module.T1VTRResult):
+            s0_data = result.m
+        else:
+            s0_data = result.s0
         save_nifti(s0_data, s0_path, header=header, affine=affine)
         console.print(f"[green]Saved S0 map to:[/] {s0_path}")
 
