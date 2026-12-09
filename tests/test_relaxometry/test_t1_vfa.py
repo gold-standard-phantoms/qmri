@@ -105,3 +105,40 @@ class TestFitVFA:
         """method='vfa' needs a repetition time."""
         with pytest.raises(ValueError, match="repetition_times"):
             t1.fit(np.ones(4), FA, method="vfa")
+
+
+class TestOptimalFlipAngles:
+    """Tests for Deoni et al. 2003's optimal two-angle DESPOT1 pair."""
+
+    def test_deoni_figure_1a(self) -> None:
+        """TR 800 ms, T1 1000 ms: Deoni 2003 Fig. 1a gives 29 and 112 degrees."""
+        low, high = t1.optimal_flip_angles(1.0, 0.8)
+        assert (round(low), round(high)) == (29, 112)
+
+    def test_deoni_figure_1b(self) -> None:
+        """TR 5 ms, T1 1000 ms: Fig. 1b reads 3 and 13 degrees off a contour plot.
+
+        Eq. 11 gives 2.4 and 13.7 degrees; the plot was read at whole degrees, so
+        agreement within one degree is what the paper supports.
+        """
+        low, high = t1.optimal_flip_angles(1.0, 0.005)
+        assert_allclose([low, high], [3.0, 13.0], atol=1.0)
+
+    def test_both_signals_are_the_requested_fraction_of_ernst(self) -> None:
+        """S(low) = S(high) = 0.71 S(Ernst)."""
+        t1_true, tr = 0.8, 0.015
+        low, high = t1.optimal_flip_angles(t1_true, tr)
+        ernst = np.rad2deg(np.arccos(np.exp(-tr / t1_true)))
+        s = t1.signal_vfa(1.0, t1_true, np.array([low, high, ernst]), tr)
+        assert_allclose(s[:2] / s[2], 0.71, rtol=1e-9)
+
+    def test_fraction_one_gives_the_ernst_angle(self) -> None:
+        """With f = 1 both angles are the Ernst angle."""
+        low, high = t1.optimal_flip_angles(1.0, 0.02, signal_fraction=1.0)
+        ernst = np.rad2deg(np.arccos(np.exp(-0.02 / 1.0)))
+        assert_allclose([low, high], [ernst, ernst], rtol=1e-9)
+
+    def test_rejects_bad_fraction(self) -> None:
+        """Fractions outside (0, 1] are rejected."""
+        with pytest.raises(ValueError, match="signal_fraction"):
+            t1.optimal_flip_angles(1.0, 0.02, signal_fraction=1.2)

@@ -95,6 +95,14 @@ $$
 S(\theta) = M_0 \sin(\kappa\theta) \frac{1 - E_1}{1 - E_1 \cos(\kappa\theta)}
 $$
 
+#### Choosing two flip angles
+
+`t1.optimal_flip_angles(t1, tr)` returns the pair that maximises T1 precision for an expected T1: both signals at
+0.71 of the Ernst-angle signal (Deoni et al. 2003, Eq. 11). It reproduces Deoni's Fig. 1a (TR 800 ms, T1 1 s:
+28.8° and 111.9°, against 29° and 112°); for TR 5 ms it gives 2.4° and 13.7°, which Deoni's contour plot (Fig. 1b)
+reads as 3° and 13°. Deoni also found that averaging the optimal pair improves precision more per unit time than
+adding further angles.
+
 #### Transmit field (B1)
 
 $\kappa$ is the relative transmit field: the flip angle achieved divided by the nominal one. VFA T1 is very sensitive to it. In the small-angle limit with $TR \ll T_1$, data acquired at $\kappa\theta$ but fitted with the nominal $\theta$ give
@@ -107,7 +115,13 @@ so a 10 % under-rotation ($\kappa = 0.9$) lowers T1 by about 19 %. This is Helms
 
 #### Assumptions
 
-- Perfect RF and gradient spoiling (incomplete spoiling biases T1 and is not modelled).
+- Perfect RF and gradient spoiling. **This is the assumption most often broken.** At vendor default RF phase
+  increments (GE 115.4°, Philips 150°, Siemens 50°; Yarnykh 2010, Helms 2011) product sequences leave residual
+  transverse magnetisation. Yarnykh (2010) reports that the Philips default "results in a considerable overestimation
+  of measured T1". Preibisch & Deichmann (2009) found apparent T1 "systematically too long" at 50° (+12 % in their phantom)
+  and give a correction (their Eqs. 6–8) that is valid only for their protocol. Neither the fit nor B1 correction removes
+  this bias. Strong spoiling makes it small (Yarnykh 2010: TR 15–20 ms, spoiler area 280–450 mT·ms/m, increment 169°,
+  < 2 %). Otherwise report the result as an apparent T1.
 - The same receive gain and intensity scaling in every flip-angle image. Separate series must not be re-prescanned, and Philips images should be compared as floating-point values (Chenevert et al. 2014).
 - T2* decay at the echo time is the same for every flip angle and is absorbed into $M_0$.
 

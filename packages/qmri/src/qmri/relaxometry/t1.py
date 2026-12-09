@@ -42,6 +42,15 @@ References:
            angle method by linear display of the algebraic Ernst equation."
            MRM 66(3):669-77, 2011 (Eq. 1 signal model; Eqs. 22-23 B1 bias,
            T1_app ~ T1 f(x)^2).
+    .. [5] Deoni, S.C.L., et al. "Rapid combined T1 and T2 mapping using gradient
+           recalled acquisition in the steady state." MRM 49(3):515-26, 2003
+           (Eqs. 1-3 DESPOT1; Eq. 11 optimal two-angle pair).
+    .. [6] Yarnykh, V.L. "Optimal radiofrequency and gradient spoiling for
+           improved accuracy of T1 and B1 measurements using fast steady-state
+           techniques." MRM 63(6):1610-26, 2010.
+    .. [7] Preibisch, C., Deichmann, R. "Influence of RF spoiling on the
+           stability and accuracy of T1 mapping based on spoiled FLASH with
+           varying flip angles." MRM 61(1):125-35, 2009.
     .. [4] Chenevert, T.L., et al. "Errors in quantitative image analysis due to
            platform-dependent image scaling." Transl Oncol 7(1):65-71, 2014
            (VFA images from separate Philips series must be compared as
@@ -66,6 +75,7 @@ __all__ = [
     "fit_ir",
     "fit_vfa",
     "fit_vtr",
+    "optimal_flip_angles",
     "signal_ir",
     "signal_ir_classical",
     "signal_vfa",
@@ -671,7 +681,13 @@ def fit_vfa(
     2011, Eq. 23), so a 10 % under-rotation gives about 19 % lower T1 (Keenan et
     al. 2021: "approximately 20 %"). Pass a B1 map (``b1``, achieved / nominal,
     Helms Eq. 22: alpha = f(x) * alpha_nom) to correct for it.
-    Incomplete RF spoiling is not modelled.
+    Incomplete RF spoiling is not modelled, and neither the fit nor B1 correction
+    removes it: with product sequences at vendor default RF phase increments
+    (GE 115.4°, Philips 150°, Siemens 50°) VFA T1 can be biased by of the order of
+    10-28 % (Yarnykh 2010; Preibisch & Deichmann 2009), worst for long-T2,
+    freely diffusing samples such as phantom vials. Report such results as
+    apparent T1, or use strong spoiling (Yarnykh 2010: TR 15-20 ms, gradient
+    spoiler area 280-450 mT·ms/m, phase increment 169°, < 2 % error).
 
     Images acquired as separate series must share the same receive gain and
     intensity scaling (on Philips, use floating-point values).
@@ -761,6 +777,53 @@ def fit_vfa(
         t1=t1_flat.reshape(spatial_shape),
         m0=flat_result[:, 1].reshape(spatial_shape),
     )
+
+
+def optimal_flip_angles(
+    t1: float,
+    repetition_time: float,
+    signal_fraction: float = 0.71,
+) -> tuple[float, float]:
+    r"""Two-angle DESPOT1 flip angles that maximise T1 precision.
+
+    Deoni et al. (2003) show that the precision of a two-angle VFA measurement is
+    best when both signals equal ``signal_fraction`` (0.71) of the signal at the
+    Ernst angle. The two angles are (Deoni et al. 2003, Eq. 11)
+
+    $$\alpha = \cos^{-1}\left[\frac{f^2 E_1 \pm (1 - E_1^2)\sqrt{1 - f^2}}
+    {1 - E_1^2 (1 - f^2)}\right], \qquad E_1 = \exp(-TR/T_1)$$
+
+    With $f = 1$ both reduce to the Ernst angle.
+
+    Args:
+        t1: Expected T1 in seconds (choose the middle of the range of interest).
+        repetition_time: Repetition time (TR) in seconds.
+        signal_fraction: Fraction $f$ of the Ernst-angle signal (default 0.71).
+
+    Returns:
+        The low and high flip angles in degrees.
+
+    Raises:
+        ValueError: If ``signal_fraction`` is not in (0, 1].
+
+    Example:
+        ```python
+        from qmri.relaxometry import t1
+
+        low, high = t1.optimal_flip_angles(t1=1.0, repetition_time=0.8)
+        # 28.8 and 111.9 degrees (Deoni et al. 2003, Fig. 1a: 29 and 112)
+        ```
+    """
+    if not 0 < signal_fraction <= 1:
+        msg = "signal_fraction must be in (0, 1]"
+        raise ValueError(msg)
+    f = signal_fraction
+    e1 = float(np.exp(-repetition_time / t1))
+    root = (1 - e1**2) * np.sqrt(1 - f**2)
+    denominator = 1 - e1**2 * (1 - f**2)
+    high = float(np.degrees(np.arccos((f**2 * e1 - root) / denominator)))
+    low = float(np.degrees(np.arccos(np.clip((f**2 * e1 + root) / denominator, -1, 1))))
+    return low, high
 
 
 def fit(
