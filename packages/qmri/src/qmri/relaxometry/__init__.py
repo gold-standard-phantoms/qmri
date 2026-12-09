@@ -3,7 +3,7 @@
 This module provides functions for quantitative T1 and T2 mapping.
 
 Submodules:
-    t1: T1 relaxometry (inversion recovery, variable TR)
+    t1: T1 relaxometry (inversion recovery, variable TR, variable flip angle)
     t2: T2 relaxometry (mono-exponential decay)
 
 Example:
