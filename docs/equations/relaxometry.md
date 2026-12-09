@@ -103,7 +103,7 @@ $$
 T_{1,\text{apparent}} = \kappa^2 \, T_1
 $$
 
-so a 10 % under-rotation ($\kappa = 0.9$) lowers T1 by about 19 %. Keenan et al. (2021) give the same rule of thumb (relative T1 error about twice the relative flip-angle error) and report position-dependent VFA bias on the ISMRM/NIST system phantom that they attribute to B1. Pass a B1 map as `b1=` to correct for it.
+so a 10 % under-rotation ($\kappa = 0.9$) lowers T1 by about 19 %. This is Helms et al. (2011, Eq. 23): $T_{1,\text{app}} \approx T_1 f(x)^2$, with $f(x)$ the flip-angle bias field. With the exact model Boudreau et al. (2017) find larger errors at large biases (a 20 % flip-angle error gives 57 % in T1 for TR 15 ms, 3°/20°). Keenan et al. (2021) give the same rule of thumb (relative T1 error about twice the relative flip-angle error) and report position-dependent VFA bias on the ISMRM/NIST system phantom that they attribute to B1. Pass a B1 map as `b1=` to correct for it.
 
 #### Assumptions
 

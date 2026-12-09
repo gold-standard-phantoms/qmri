@@ -40,7 +40,12 @@ References:
            (Eq. 4: the VFA signal model fitted by non-linear least squares).
     .. [3] Helms, G., et al. "Identification of signal bias in the variable flip
            angle method by linear display of the algebraic Ernst equation."
-           MRM 66(3):669-77, 2011.
+           MRM 66(3):669-77, 2011 (Eq. 1 signal model; Eqs. 22-23 B1 bias,
+           T1_app ~ T1 f(x)^2).
+    .. [4] Chenevert, T.L., et al. "Errors in quantitative image analysis due to
+           platform-dependent image scaling." Transl Oncol 7(1):65-71, 2014
+           (VFA images from separate Philips series must be compared as
+           floating-point values).
 """
 
 from dataclasses import dataclass
@@ -661,10 +666,11 @@ def fit_vfa(
     non-linear least squares (as in Keenan et al. 2021), starting from the
     linear DESPOT1 estimate; ``"linear"`` returns that linear estimate alone.
 
-    The fit is only as good as the flip angles. T1 from VFA scales with the
-    square of the transmit-field error in the small-angle limit, so a 10 %
-    under-rotation gives about 19 % lower T1 (Keenan et al. 2021: "approximately
-    20 %"). Pass a B1 map (``b1``, achieved / nominal) to correct for it.
+    The fit is only as good as the flip angles. In the small-angle limit the
+    apparent T1 is T1 times the square of the flip-angle bias field (Helms et al.
+    2011, Eq. 23), so a 10 % under-rotation gives about 19 % lower T1 (Keenan et
+    al. 2021: "approximately 20 %"). Pass a B1 map (``b1``, achieved / nominal,
+    Helms Eq. 22: alpha = f(x) * alpha_nom) to correct for it.
     Incomplete RF spoiling is not modelled.
 
     Images acquired as separate series must share the same receive gain and
