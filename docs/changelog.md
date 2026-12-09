@@ -5,6 +5,14 @@ All notable changes to qmri will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Relaxometry**: variable flip angle (VFA / DESPOT1) T1 mapping, `t1.signal_vfa` and
+  `t1.fit_vfa` (non-linear least squares from a linear DESPOT1 start, or linear only), with
+  optional B1 (relative transmit field) correction as a scalar or a map; `t1.fit(method="vfa")`.
+
 ## [0.1.0] - Unreleased
 
 Initial release of qmri, providing pure MRI signal models and fitting algorithms for quantitative MRI analysis.

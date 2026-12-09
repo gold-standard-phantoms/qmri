@@ -1,7 +1,7 @@
 r"""T1 relaxometry fitting and signal models.
 
-This module provides functions for T1 mapping using inversion recovery (IR)
-and variable repetition time (VTR) methods.
+This module provides functions for T1 mapping using inversion recovery (IR),
+variable repetition time (VTR) and variable flip angle (VFA) methods.
 
 Signal Models
 
@@ -24,9 +24,23 @@ $$S = M \left(1 - \exp\left(-\frac{TR}{T_1}\right)\right)$$
 
 where M is the equilibrium magnetisation.
 
+**Variable Flip Angle (VFA, DESPOT1)**: spoiled gradient echo at fixed TR,
+
+$$S = M_0 \sin(\kappa\theta)
+\frac{1 - E_1}{1 - E_1 \cos(\kappa\theta)}, \qquad E_1 = \exp(-TR/T_1)$$
+
+where $\theta$ is the nominal flip angle and $\kappa$ the relative transmit
+field (B1), so $\kappa\theta$ is the flip angle actually achieved.
+
 References:
     .. [1] Barral, J.K., et al. "A robust methodology for in vivo T1 mapping."
            MRM 64(4):1057-67, 2010.
+    .. [2] Keenan, K.E., et al. "Multi-site, multi-platform comparison of MRI T1
+           measurement using the system phantom." PLoS One 16(6):e0252966, 2021
+           (Eq. 4: the VFA signal model fitted by non-linear least squares).
+    .. [3] Helms, G., et al. "Identification of signal bias in the variable flip
+           angle method by linear display of the algebraic Ernst equation."
+           MRM 66(3):669-77, 2011.
 """
 
 from dataclasses import dataclass
@@ -41,12 +55,15 @@ __all__ = [
     "T1Model",
     "T1Result",
     "T1IRResult",
+    "T1VFAResult",
     "T1VTRResult",
     "fit",
     "fit_ir",
+    "fit_vfa",
     "fit_vtr",
     "signal_ir",
     "signal_ir_classical",
+    "signal_vfa",
     "signal_vtr",
 ]
 
@@ -99,6 +116,18 @@ class T1VTRResult(T1Result):
     """
 
     m: NDArray[np.floating]
+
+
+@dataclass(frozen=True)
+class T1VFAResult(T1Result):
+    """Result of variable flip angle T1 fitting.
+
+    Attributes:
+        t1: T1 relaxation time in seconds.
+        m0: Equilibrium magnetisation (signal scale), including receive gain.
+    """
+
+    m0: NDArray[np.floating]
 
 
 def signal_ir(
@@ -504,15 +533,239 @@ def fit_vtr(
     )
 
 
+def signal_vfa(
+    m0: NDArray[np.floating] | float,
+    t1: NDArray[np.floating] | float,
+    flip_angles: NDArray[np.floating],
+    repetition_time: float,
+    b1: NDArray[np.floating] | float = 1.0,
+) -> NDArray[np.floating]:
+    r"""Calculate the spoiled gradient echo signal at variable flip angle.
+
+    Implements the steady-state spoiled gradient echo (Ernst) equation:
+
+    $$S = M_0 \sin(\kappa\theta)
+    \frac{1 - E_1}{1 - E_1 \cos(\kappa\theta)}, \qquad E_1 = \exp(-TR/T_1)$$
+
+    T2* decay at the echo time is common to every flip angle and is absorbed
+    into $M_0$. Perfect spoiling is assumed.
+
+    Args:
+        m0: Equilibrium magnetisation.
+        t1: T1 relaxation time in seconds.
+        flip_angles: Nominal flip angles in **degrees**.
+        repetition_time: Repetition time (TR) in seconds.
+        b1: Relative transmit field $\kappa$ (achieved / nominal flip angle).
+
+    Returns:
+        Signal intensity at each flip angle.
+
+    Example:
+        ```python
+        import numpy as np
+        from qmri.relaxometry import t1
+
+        fa = np.array([2.0, 5.0, 10.0, 15.0])
+        signal = t1.signal_vfa(m0=1000, t1=1.0, flip_angles=fa, repetition_time=0.015)
+        ```
+    """
+    m0_val = np.asarray(m0)
+    t1_val = np.asarray(t1)
+    alpha = np.deg2rad(np.asarray(flip_angles)) * np.asarray(b1)
+    e1 = np.exp(-repetition_time / t1_val)
+
+    result: NDArray[np.floating] = (
+        m0_val * np.sin(alpha) * (1 - e1) / (1 - e1 * np.cos(alpha))
+    )
+    return result
+
+
+def _vfa_linear(
+    signal: NDArray[np.floating],
+    alpha: NDArray[np.floating],
+    repetition_time: float,
+) -> NDArray[np.floating] | None:
+    """Linear DESPOT1 estimate: regress S/sin(a) on S/tan(a); slope = E1."""
+    x = signal / np.tan(alpha)
+    y = signal / np.sin(alpha)
+    if np.ptp(x) <= 0:
+        return None
+    slope, intercept = np.polyfit(x, y, 1)
+    if not 0 < slope < 1:
+        return None
+    t1_val = -repetition_time / np.log(slope)
+    m0_val = intercept / (1 - slope)
+    return np.array([t1_val, m0_val])
+
+
+def _residual_vfa(
+    x: NDArray[np.floating],
+    signal: NDArray[np.floating],
+    alpha: NDArray[np.floating],
+    tr: float,
+) -> NDArray[np.floating]:
+    """Residual function for the VFA model (alpha already B1-scaled, radians)."""
+    e1 = np.exp(-tr / x[0])
+    result: NDArray[np.floating] = signal - x[1] * np.sin(alpha) * (1 - e1) / (
+        1 - e1 * np.cos(alpha)
+    )
+    return result
+
+
+def _fit_vfa_voxel(
+    signal: NDArray[np.floating],
+    alpha: NDArray[np.floating],
+    repetition_time: float,
+    method: Literal["nlls", "linear"],
+    max_t1: float,
+) -> NDArray[np.floating] | None:
+    """Fit the VFA model to a single voxel."""
+    linear = _vfa_linear(signal, alpha, repetition_time)
+    if method == "linear":
+        return linear
+
+    if linear is not None and np.all(np.isfinite(linear)) and linear[1] > 0:
+        x0 = np.array([min(linear[0], max_t1), linear[1]])
+    else:
+        x0 = np.array([1.0, float(np.max(signal)) * 10.0])
+    try:
+        result = least_squares(
+            _residual_vfa,
+            x0,
+            args=(signal, alpha, repetition_time),
+            bounds=([1e-6, 0.0], [max_t1, np.inf]),
+            method="trf",
+            max_nfev=10000,
+        )
+        if result.success:
+            return_val: NDArray[np.floating] = result.x
+            return return_val
+    except Exception:  # noqa: BLE001
+        pass
+    return linear
+
+
+def fit_vfa(
+    signal: NDArray[np.floating],
+    flip_angles: NDArray[np.floating],
+    repetition_time: float,
+    *,
+    b1: NDArray[np.floating] | float = 1.0,
+    method: Literal["nlls", "linear"] = "nlls",
+    mask: NDArray[np.bool_] | None = None,
+    max_t1: float = 20.0,
+) -> T1VFAResult:
+    """Fit T1 using the variable flip angle (DESPOT1) method.
+
+    The default ``"nlls"`` method fits the spoiled gradient echo equation by
+    non-linear least squares (as in Keenan et al. 2021), starting from the
+    linear DESPOT1 estimate; ``"linear"`` returns that linear estimate alone.
+
+    The fit is only as good as the flip angles. T1 from VFA scales with the
+    square of the transmit-field error in the small-angle limit, so a 10 %
+    under-rotation gives about 19 % lower T1 (Keenan et al. 2021: "approximately
+    20 %"). Pass a B1 map (``b1``, achieved / nominal) to correct for it.
+    Incomplete RF spoiling is not modelled.
+
+    Images acquired as separate series must share the same receive gain and
+    intensity scaling (on Philips, use floating-point values).
+
+    Args:
+        signal: Signal intensities. Last dimension corresponds to flip angles.
+        flip_angles: Nominal flip angles in **degrees**.
+        repetition_time: Repetition time (TR) in seconds.
+        b1: Relative transmit field, scalar or with the spatial shape of
+            ``signal`` (default 1.0, no correction).
+        method: ``"nlls"`` (default) or ``"linear"``.
+        mask: Boolean mask for processing.
+        max_t1: Maximum valid T1 value in seconds (default 20.0).
+
+    Returns:
+        Fitted T1 and M0.
+
+    Raises:
+        ValueError: If the number of flip angles does not match the signal, fewer
+            than two flip angles are given, or ``b1`` has the wrong shape.
+
+    Example:
+        ```python
+        import numpy as np
+        from qmri.relaxometry import t1
+
+        fa = np.array([2.0, 5.0, 10.0, 15.0])
+        signal = t1.signal_vfa(m0=1000, t1=1.2, flip_angles=fa, repetition_time=0.015)
+        result = t1.fit_vfa(signal, fa, repetition_time=0.015)
+        print(f"T1 = {float(result.t1):.2f} s")
+        ```
+    """
+    signal = np.asarray(signal, dtype=np.float64)
+    angles = np.asarray(flip_angles, dtype=np.float64)
+
+    if signal.shape[-1] != len(angles):
+        msg = (
+            f"Signal has {signal.shape[-1]} time points, "
+            f"but {len(angles)} flip angles provided"
+        )
+        raise ValueError(msg)
+    if len(np.unique(angles)) < 2:
+        msg = "At least two distinct flip angles are required"
+        raise ValueError(msg)
+
+    spatial_shape = signal.shape[:-1]
+    b1_arr = np.broadcast_to(np.asarray(b1, dtype=np.float64), spatial_shape)
+    if b1_arr.shape != spatial_shape:
+        msg = f"b1 shape {np.shape(b1)} does not match spatial shape {spatial_shape}"
+        raise ValueError(msg)
+    alpha_nominal = np.deg2rad(angles)
+
+    if signal.ndim == 1:
+        result = _fit_vfa_voxel(
+            signal, alpha_nominal * float(b1_arr), repetition_time, method, max_t1
+        )
+        if result is None:
+            result = np.zeros(2)
+        t1_val = float(result[0])
+        if not np.isfinite(t1_val) or t1_val < 0 or t1_val > max_t1:
+            t1_val = 0.0
+        return T1VFAResult(t1=np.asarray(t1_val), m0=np.asarray(result[1]))
+
+    flat_signal = signal.reshape(-1, signal.shape[-1])
+    flat_b1 = b1_arr.reshape(-1)
+    n_voxels = flat_signal.shape[0]
+    flat_mask = np.ones(n_voxels, dtype=bool) if mask is None else mask.reshape(-1)
+    flat_result = np.zeros((n_voxels, 2), dtype=np.float64)
+
+    for idx in range(n_voxels):
+        if not flat_mask[idx] or flat_b1[idx] <= 0:
+            continue
+        voxel_result = _fit_vfa_voxel(
+            flat_signal[idx],
+            alpha_nominal * flat_b1[idx],
+            repetition_time,
+            method,
+            max_t1,
+        )
+        if voxel_result is not None:
+            flat_result[idx] = voxel_result
+
+    t1_flat = flat_result[:, 0]
+    t1_flat[~np.isfinite(t1_flat)] = 0.0
+    t1_flat[(t1_flat < 0) | (t1_flat > max_t1)] = 0.0
+    return T1VFAResult(
+        t1=t1_flat.reshape(spatial_shape),
+        m0=flat_result[:, 1].reshape(spatial_shape),
+    )
+
+
 def fit(
     signal: NDArray[np.floating],
     time_points: NDArray[np.floating],
     *,
-    method: Literal["ir", "ir_classical", "vtr"] = "ir",
+    method: Literal["ir", "ir_classical", "vtr", "vfa"] = "ir",
     repetition_times: NDArray[np.floating] | float | None = None,
     mask: NDArray[np.bool_] | None = None,
     max_t1: float = 20.0,
-) -> T1IRResult | T1VTRResult:
+) -> T1IRResult | T1VTRResult | T1VFAResult:
     """Fit T1 using specified method.
 
     This is a convenience function that dispatches to the appropriate
@@ -520,10 +773,11 @@ def fit(
 
     Args:
         signal: Signal intensities. Last dimension corresponds to time points.
-        time_points: Time points in seconds (TI for IR methods, TR for VTR).
+        time_points: Time points in seconds (TI for IR methods, TR for VTR),
+            or nominal flip angles in degrees for VFA.
         method: Fitting method (default "ir").
-        repetition_times: TR values for IR methods (required for "ir" and
-            "ir_classical").
+        repetition_times: TR values for IR methods (required for "ir",
+            "ir_classical" and "vfa"; a single TR for "vfa").
         mask: Boolean mask for processing.
         max_t1: Maximum valid T1 value in seconds (default 20.0).
 
@@ -547,6 +801,17 @@ def fit(
         )
     elif method == "vtr":
         return fit_vtr(signal, time_points, mask=mask, max_t1=max_t1)
+    elif method == "vfa":
+        if repetition_times is None:
+            msg = "repetition_times (a single TR) required for method 'vfa'"
+            raise ValueError(msg)
+        tr_values = np.atleast_1d(np.asarray(repetition_times, dtype=np.float64))
+        if len(np.unique(tr_values)) != 1:
+            msg = "method 'vfa' needs one repetition time for every flip angle"
+            raise ValueError(msg)
+        return fit_vfa(
+            signal, time_points, float(tr_values[0]), mask=mask, max_t1=max_t1
+        )
     else:
         msg = f"Unknown method: {method}"
         raise ValueError(msg)

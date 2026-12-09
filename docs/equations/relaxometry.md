@@ -89,6 +89,28 @@ $$
 T_1 = -\frac{TR}{\ln(E_1)}
 $$
 
+`qmri.relaxometry.t1.fit_vfa` uses this linear estimate as the starting point and then fits the full spoiled gradient echo signal by non-linear least squares, as in Keenan et al. (2021, Eq. 4):
+
+$$
+S(\theta) = M_0 \sin(\kappa\theta) \frac{1 - E_1}{1 - E_1 \cos(\kappa\theta)}
+$$
+
+#### Transmit field (B1)
+
+$\kappa$ is the relative transmit field: the flip angle achieved divided by the nominal one. VFA T1 is very sensitive to it. In the small-angle limit with $TR \ll T_1$, data acquired at $\kappa\theta$ but fitted with the nominal $\theta$ give
+
+$$
+T_{1,\text{apparent}} = \kappa^2 \, T_1
+$$
+
+so a 10 % under-rotation ($\kappa = 0.9$) lowers T1 by about 19 %. Keenan et al. (2021) give the same rule of thumb (relative T1 error about twice the relative flip-angle error) and report position-dependent VFA bias on the ISMRM/NIST system phantom that they attribute to B1. Pass a B1 map as `b1=` to correct for it.
+
+#### Assumptions
+
+- Perfect RF and gradient spoiling (incomplete spoiling biases T1 and is not modelled).
+- The same receive gain and intensity scaling in every flip-angle image. Separate series must not be re-prescanned, and Philips images should be compared as floating-point values (Chenevert et al. 2014).
+- T2* decay at the echo time is the same for every flip angle and is absorbed into $M_0$.
+
 ## T2 Relaxometry
 
 ### Mono-exponential T2 Decay
