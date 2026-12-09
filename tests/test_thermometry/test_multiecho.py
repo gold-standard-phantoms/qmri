@@ -571,8 +571,15 @@ class TestDfInitStrategies:
             )
             assert_allclose(result.temperature, temp, atol=0.5)
 
-    def test_multistart_recovers_cold_where_fixed_aliases(self) -> None:
-        """On the aliasing-prone grid, multistart beats the fixed start at 10 °C."""
+    def test_multistart_recovers_cold_temperature(self) -> None:
+        """At 10 °C the data-driven starts recover the temperature.
+
+        Whether the single fixed start falls into an aliased basin depends on the
+        optimiser's path, which changes between SciPy releases (on SciPy 1.15 it
+        aliases at 5, 17.5 and 42.5 °C on this grid, on 1.18 nowhere), so the
+        test asserts only what multistart guarantees: the right answer, and a fit
+        at least as good as the fixed start's.
+        """
         b0 = 3.0
         echo_times = np.linspace(0.001, 0.024, 24)
         temp = 10.0
@@ -591,33 +598,56 @@ class TestDfInitStrategies:
             signal, echo_times, b0, method="single", df_init="lombscargle"
         )
 
-        # The fixed start aliases to a spurious hot temperature here...
-        assert abs(fixed.temperature - temp) > 50.0
-        # ...while the data-driven starts recover the true value.
         assert_allclose(multistart.temperature, temp, atol=0.5)
         assert_allclose(lombscargle.temperature, temp, atol=0.5)
         # Multistart never returns a worse fit than the fixed start.
-        assert multistart.r_squared >= fixed.r_squared
+        assert multistart.r_squared >= fixed.r_squared - 1e-12
 
-    def test_df_init_threads_through_image_fit(self) -> None:
+    def test_multistart_includes_the_fixed_start(self) -> None:
+        """Multistart tries the fixed default as well as the data-driven estimate."""
+        b0 = 3.0
+        echo_times = np.linspace(0.001, 0.024, 24)
+        df = multiecho.calculate_df_from_temperature(10.0, b0)
+        signal = multiecho.thermometry_signal_model(
+            echo_times, 1.0, 0.5, 30.0, 40.0, df, 0.0
+        )
+        fixed = multiecho._df_start_values(echo_times, signal, "fixed")
+        multistart = multiecho._df_start_values(echo_times, signal, "multistart")
+        assert fixed == [multiecho._DEFAULT_DF_GUESS]
+        assert any(abs(g - multiecho._DEFAULT_DF_GUESS) <= 1.0 for g in multistart)
+        assert len(multistart) == 2
+
+    def test_df_init_threads_through_image_fit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """df_init is honoured by the segmentation-driven image fit."""
         b0 = 3.0
         echo_times = np.linspace(0.001, 0.024, 24)
         signal, segmentation = _make_segmented_volume({1: 10.0}, echo_times, b0)
 
-        _, fixed = multiecho.fit_multiecho_thermometry_image(
-            signal, segmentation, echo_times, b0, method="regionwise", df_init="fixed"
-        )
-        _, multistart = multiecho.fit_multiecho_thermometry_image(
-            signal,
-            segmentation,
-            echo_times,
-            b0,
-            method="regionwise",
-            df_init="multistart",
-        )
-        assert abs(fixed[0].temperature - 10.0) > 50.0
-        assert_allclose(multistart[0].temperature, 10.0, atol=0.5)
+        seen: list[str] = []
+        original = multiecho._df_start_values
+
+        def spy(
+            times: np.ndarray, values: np.ndarray, df_init: multiecho.DfInitMethod
+        ) -> list[float]:
+            seen.append(df_init)
+            return original(times, values, df_init)
+
+        monkeypatch.setattr(multiecho, "_df_start_values", spy)
+        for df_init in ("fixed", "multistart"):
+            seen.clear()
+            _, results = multiecho.fit_multiecho_thermometry_image(
+                signal,
+                segmentation,
+                echo_times,
+                b0,
+                method="regionwise",
+                df_init=df_init,  # type: ignore[arg-type]
+            )
+            assert seen and set(seen) == {df_init}
+            if df_init == "multistart":
+                assert_allclose(results[0].temperature, 10.0, atol=0.5)
 
 
 def _make_region_signal(
