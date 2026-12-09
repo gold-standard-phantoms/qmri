@@ -5,6 +5,8 @@
 #   Check Commits          commitizen check of origin/main..HEAD (shared GSP composite action)
 #   Lint Checks            ruff check (format check left out, see below)
 #   Check Documentation    mkdocs build --strict (the site docs.yml deploys from main)
+#   Run Tests (Python 3.10), Run Tests (Python 3.13)
+#                          pytest on the requires-python floor and the newest Python
 #
 # Why this does not call the shared python-test.yml workflow:
 #   - uv.lock is gitignored, so the shared `uv sync --frozen` fails ("Unable to find lockfile");
@@ -19,11 +21,13 @@
 # Once uv.lock is committed, the install steps switch to `uv sync --locked` without edits.
 #
 # Left out because they are red on main today (enable once fixed):
-#   ruff format --check (6 files with ruff 0.14.14, 15 with 0.17.0),
-#   mypy (fresh resolve: 12 errors on Python 3.10, 5 on 3.13; with the developer's local uv.lock:
-#   0 on 3.13, 7 on 3.10), pytest (2 of 457 fail on 3.10 and 3.13:
-#   tests/test_thermometry/test_multiecho.py::TestDfInitStrategies, the fixed-init fit does not
-#   alias as the tests expect).
+#   ruff format --check (6 files with ruff 0.14.14, 15 with 0.17.x; the count depends on the
+#   unpinned ruff version),
+#   mypy (fresh resolve, 2026-12-09: 12 errors on Python 3.10, 5 on 3.13 - unused type: ignore
+#   comments in qmri-io's nifti.py, and "Module not callable" on scipy.optimize.least_squares
+#   with the stubs resolved for 3.10).
+# pytest was enabled on 2026-12-09 once the two TestDfInitStrategies tests stopped asserting that
+# the fixed start aliases (it does not at 10 degC on SciPy 1.15 or 1.18); 458 pass on 3.10 and 3.13.
 #
 # Triggers: push to any branch (GSP pattern) plus pull_request to main, so pull requests from
 # forks also report the required checks. Same-repository branches therefore run twice.
@@ -106,7 +110,7 @@ jobs:
       - name: Build documentation
         run: uv run --no-sync mkdocs build --strict
 
-  # --- Enable once green on main (and add the new contexts to the required checks) ---
+  # --- Enable once green on main (and add the new context to the required checks) ---
   # static_analysis:
   #   name: Static Analysis
   #   runs-on: ubuntu-latest
@@ -121,26 +125,26 @@ jobs:
   #     # No arguments: [tool.mypy] in pyproject.toml lists every member's src/ (namespace package).
   #     - name: Run MyPy
   #       run: uv run --no-sync mypy
-  #
-  # test:
-  #   # Contexts: "Run Tests (Python 3.10)" and "Run Tests (Python 3.13)".
-  #   name: Run Tests (Python ${{ matrix.python-version }})
-  #   runs-on: ubuntu-latest
-  #   strategy:
-  #     fail-fast: false
-  #     matrix:
-  #       python-version: ["3.10", "3.13"] # requires-python floor and newest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: astral-sh/setup-uv@v5
-  #       with:
-  #         enable-cache: true
-  #     - name: Install workspace
-  #       run: |
-  #         if [ -f uv.lock ]; then
-  #           uv sync --locked --python ${{ matrix.python-version }}
-  #         else
-  #           uv sync --python ${{ matrix.python-version }}
-  #         fi
-  #     - name: Run tests
-  #       run: uv run --no-sync pytest
+
+  test:
+    # Contexts: "Run Tests (Python 3.10)" and "Run Tests (Python 3.13)".
+    name: Run Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"] # requires-python floor and newest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install workspace
+        run: |
+          if [ -f uv.lock ]; then
+            uv sync --locked --python ${{ matrix.python-version }}
+          else
+            uv sync --python ${{ matrix.python-version }}
+          fi
+      - name: Run tests
+        run: uv run --no-sync pytest
