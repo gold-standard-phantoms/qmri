@@ -54,9 +54,9 @@ def signal_gre(
     echo_time: float,
     flip_angle: float,
 ) -> NDArray[np.floating]:
-    r"""Calculate Gradient Echo (GRE) signal.
+    r"""Calculate a Gradient Echo (GRE) steady-state signal with a transverse term.
 
-    Implements the spoiled GRE signal equation:
+    Implements:
 
     $$S = M_0 \cdot \sin(\alpha)
     \cdot \frac{1 - E_1}{1 - \cos(\alpha) \cdot E_1
@@ -76,6 +76,12 @@ def signal_gre(
         Signal intensity.
 
     Note:
+        - This is not the ideally spoiled (FLASH) signal: the $E_2$ term in the
+          denominator keeps transverse coherence between excitations, and it
+          vanishes only when $E_2 \to 0$. For the spoiled steady state, and
+          for variable flip angle T1 fitting, use
+          :func:`qmri.relaxometry.t1.signal_vfa`; fitting this signal with
+          :func:`qmri.relaxometry.t1.fit_vfa` gives a wrong T1.
         - T2* must be provided and accounts for field inhomogeneities.
         - For regions where T1, T2, or T2* is zero, the signal is set to zero
           to avoid division errors.
