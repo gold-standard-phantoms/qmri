@@ -42,12 +42,50 @@ Field strength and centre frequency:
 
 Uncertainty:
     ``method="bootstrap"`` estimates the uncertainty with a residual bootstrap
-    over the fixed echo times (see :func:`fit_multiecho_thermometry`). It does
-    not resample echoes: the echo times are fixed by the acquisition, and the
-    signal beats near the Nyquist frequency of a typical echo train (about
-    216 Hz at a Siemens 3 T against 231 Hz for a 2.16 ms echo spacing), so a
-    resample that loses the echoes pinning the beat can fit an aliased
-    frequency with an R² close to 1.
+    over the fixed echo times (see :func:`fit_multiecho_thermometry`), and
+    refits every resample from the single fit's parameters.
+
+    Release v0.1.0 resampled echoes and refitted each resample from scratch.
+    With evenly spaced echoes the magnitude signal cannot tell a beat at Δf
+    from one at 1/ΔTE - Δf (the free phase absorbs the difference), on the
+    full train and on every subset of it. The beat sits near the Nyquist
+    frequency of a typical train (about 215 Hz for a phantom at 15 °C on a
+    scanner at 123.2 MHz, against 231 Hz for a 2.16 ms spacing), where both
+    branches are plausible, so a fresh fit sometimes lands on the other
+    branch. Such a resample has an R² near 1, passes the R² filter, and
+    enters the mean and SD: one resample in 200 on the alias raised the plain
+    SD from about 0.09 °C to 1.89 °C in the user guide's example. Duplicating
+    and dropping echoes can also open further aliases on the sub-grid that a
+    resample keeps, but that needs extreme draws.
+
+    Because each residual resample is refitted from the single fit, the
+    reported uncertainty is the noise within whichever branch the single fit
+    chose. It cannot reveal that the single fit is on the wrong branch.
+
+What ``temperature_uncertainty`` covers:
+    Every ``temperature_uncertainty`` this module reports is the **fit
+    (statistical) component** only: the spread of the temperature caused by
+    the noise in the fitted signal, as the fit or the bootstrap sees it. It is
+    a Type A evaluation (GUM, JCGM 100:2008, 2.3.2 and 4.2 [12]) of one input,
+    not the combined standard uncertainty of the temperature (GUM 2.3.4 and
+    7.2.1). It excludes:
+
+    - the uncertainty of the calibration relation itself: [2] gives none for
+      its coefficients, and its ±0.5 K is agreement with Van Geet, not an
+      uncertainty;
+    - the uncertainty of the centre frequency f0 (``ImagingFrequency``), or
+      of the field strength when B0 is passed instead;
+    - partial volume, and any signal in the region other than the two
+      ethylene glycol resonances;
+    - the water content of the ethylene glycol, whose effect on the relation
+      is unknown (see "Limits of the calibration" below).
+
+    Under model error the bootstrap value also contains the misfit, but it
+    does not estimate the bias that the misfit causes (see
+    :func:`fit_multiecho_thermometry`). A combined uncertainty for a reported
+    phantom temperature needs a full budget that adds these components; it
+    belongs to the application that reports the temperature (for example a
+    phantom QA pipeline), not to this fit.
 
 Aliasing of the beat frequency:
     Only the magnitude is fitted, and the phase offset $\Delta\phi$ is free.
@@ -123,11 +161,15 @@ References:
            The source of the calibration (p. 321): "T (K) (ethylene glycol) =
            466.5 - 102.00 dd, between 273 and 416 K", with dd the chemical-shift
            difference in ppm. Since 466.5 K = 193.35 °C and 102.00 per ppm is
-           1.02e8 per unit df / f0, the form in [1] is the same relation. It
-           reports a reproducibility of ±0.2 K for its thermometer (p. 319) and
-           agreement to within ±0.5 K with Van Geet's results (p. 321; its
-           ref. 5 is Van Geet 1970, not [4]), but no uncertainty for the
-           coefficients. It cites Raiford, Fisk and Becker,
+           1.02e8 per unit df / f0, the form in [1] is the same relation. Its
+           ±0.2 K (p. 319) is the reproducibility of its reference
+           thermometer (a Pt-100 sensor in an NMR tube) with the sample
+           rotating, ±1 K without rotation; it is not an accuracy of the
+           ethylene glycol calibration. It reports agreement to within
+           ±0.5 K with Van Geet's results (p. 321; its ref. 5 is Van Geet
+           1970, not [4]), but no uncertainty for the coefficients. It does
+           not name the two resonances; [1] and [3] do (hydroxyl and
+           methylene). It cites Raiford, Fisk and Becker,
            Anal. Chem. 51: 2050-2051 (1979) only among earlier calibration
            equations; that earlier calibration has not been checked here.
 
@@ -150,55 +192,85 @@ References:
            https://doi.org/10.1021/ac50158a064
            An independent glycol calibration (p. 2228, Eq. 4): T = 466.0 -
            1.694 |dv|, dv in Hz on a 60 MHz spectrometer, 310-410 K, fit error
-           0.3 K. Taking the spectrometer as 60 MHz, it lies within 0.3 K of [2]
-           over that range (our arithmetic, not a statement of either paper).
+           0.3 K. Taking the spectrometer as 60 MHz, it lies within about
+           0.3 K of [2] over that range, the largest difference being 0.30 K
+           at 410 K (our arithmetic, not a statement of either paper).
 
     .. [5] Fox, J. and Weisberg, S. (2018), Bootstrapping Regression Models in R.
-           Appendix to An R Companion to Applied Regression, 3rd ed. Residual
-           (fixed-x) against case (random-x) resampling; the centred,
-           leverage-adjusted residuals e / sqrt(1 - h) of its residual method
-           (after Davison and Hinkley 1997, Alg. 6.3); and its caveat that
-           residual resampling assumes the model is right and the errors have
-           constant variance.
+           Appendix to An R Companion to Applied Regression, 3rd ed., §3.4.
+           Residual (fixed-x) against case (random-x) resampling, and the
+           centred, leverage-adjusted residuals e / sqrt(1 - h) - mean of its
+           residual method (after Davison and Hinkley 1997, Alg. 6.3), which
+           is the residual scheme used here. Its caveat, in full: "if the
+           model is incorrectly specified — for example, if there is
+           unmodeled nonlinearity, non-constant error variance, or outliers —
+           these characteristics will not carry over into the resampled data
+           sets. For this reason, it may be preferable to perform random-x
+           resampling even when it makes sense to think of the model matrix
+           as fixed." This module does not follow that recommendation; see
+           :func:`fit_multiecho_thermometry` for why, and for what the
+           residual bootstrap reports under model error.
 
     .. [6] Shalizi, C.R. (2011), The Bootstrap. Lecture notes, 36-402 Advanced
            Data Analysis, Carnegie Mellon University. Resampling residuals with
            the design held fixed.
 
-    .. [7] Cameron, A.C., Gelbach, J.B. and Miller, D.L. (2008), Bootstrap-based
-           improvements for inference with clustered errors. Rev. Econ. Stat.,
-           90(3): 414-427. https://doi.org/10.1162/rest.90.3.414
-           The Rademacher weights (+1 or -1, each with probability 0.5) used by
-           ``bootstrap_scheme="wild"``.
+    .. [7] Cameron, A.C., Gelbach, J.B. and Miller, D.L. (2007), Bootstrap-based
+           improvements for inference with clustered errors. NBER Technical
+           Working Paper 344. https://doi.org/10.3386/t0344 (published in
+           Rev. Econ. Stat. 90(3): 414-427, 2008; the working paper is the
+           version read). Uses Rademacher weights (+1 or -1, each with
+           probability 0.5), applied per cluster, and calls them by that name
+           (§3.2); its footnote 8 credits Davidson and Flachaire (2001) for
+           support of these weights when the errors are asymmetric. ±1
+           weights are older: [9] §7(i) already uses them.
 
     .. [8] Freedman, D.A. (1981), Bootstrapping regression models. Ann. Stat.,
            9(6): 1218-1228. https://doi.org/10.1214/aos/1176345638
            In the regression model the design is fixed and the errors are
            homoscedastic, and "it is appropriate to resample the centered
            residuals" (p. 1220); without centring "the bootstrap will usually
-           fail". It treats linear least squares only.
+           fail". It treats linear least squares only, with p fixed and n
+           large (p. 1218); here n is the number of echoes (32 in the tests)
+           and p = 6, so its results are a guide, not a guarantee.
 
     .. [9] Wu, C.F.J. (1986), Jackknife, bootstrap and other resampling methods
            in regression analysis. Ann. Stat., 14(4): 1261-1295.
            https://doi.org/10.1214/aos/1176350142
-           Shows that the plain residual bootstrap is biased and inconsistent
-           for heteroscedastic errors (§2), and proposes (§7) resampling
-           y* = fitted + r t* / sqrt(1 - w), with w the leverage and t* of mean
-           0 and variance 1, which keeps each residual at its own observation
-           and is robust to heteroscedasticity. Linear models.
+           Shows that the plain residual bootstrap (which normalises the
+           residuals by (1 - k/n)^(1/2), not by each leverage) is biased and
+           inconsistent for heteroscedastic errors (§2), and proposes (§7)
+           resampling y* = fitted + r t* / sqrt(1 - w), with w the leverage
+           and t* of mean 0 and variance 1, which keeps each residual at its
+           own observation and is robust to heteroscedasticity. Linear
+           models. Of its §7(i) ±1 weights it notes that they "seem to assume
+           the symmetry of the underlying errors".
 
     .. [10] Mammen, E. (1993), Bootstrap and wild bootstrap for high dimensional
             linear models. Ann. Stat., 21(1): 255-285.
             https://doi.org/10.1214/aos/1176349025
             Names the "wild bootstrap" (p. 257) and proves its consistency for
-            linear models (Theorem 1, p. 259). Its two-point weights are not
-            the ones used here; see [7].
+            linear models with a random design, (X, Y) pairs drawn i.i.d.
+            (Theorem 1, p. 259). Its two-point weights are not the ones used
+            here; see [7].
 
     .. [11] Rousseeuw, P.J. and Croux, C. (1993), Alternatives to the median
             absolute deviation. J. Am. Stat. Assoc., 88(424): 1273-1283.
             https://doi.org/10.1080/01621459.1993.10476408
             For the MAD to be consistent for the standard deviation of a
-            Gaussian, "we need to set b = 1.4826" (p. 1273).
+            Gaussian, "we need to set b = 1.4826" (p. 1273). The MAD has a Gaussian
+            efficiency of 37 %, so at n_bootstrap = 100 the reported spread
+            itself has a relative standard error of about sqrt(1.36 / 100),
+            about 12 % (our arithmetic); n_bootstrap = 400 gives about 6 %.
+
+    .. [12] JCGM 100:2008, Evaluation of measurement data - Guide to the
+            expression of uncertainty in measurement (GUM). Standard
+            uncertainty (2.3.1), Type A evaluation (2.3.2, 4.2), combined
+            standard uncertainty (2.3.4) and reporting it (7.2.1).
+
+    .. [13] JCGM 101:2008, GUM Supplement 1, Propagation of distributions
+            using a Monte Carlo method. Takes the plain standard deviation of
+            the Monte Carlo values as the standard uncertainty (7.6).
 
     Limits of the calibration: neither [2] nor [4] states the sample
     composition (neat or diluted ethylene glycol, or its water content), and
@@ -210,14 +282,17 @@ References:
     How the bootstrap uses these sources: the residual scheme resamples
     centred residuals with the echo times held fixed, as [8] does for linear
     regression (see also [5] and [6]); applying it to this nonlinear fit, with
-    leverages from the Jacobian at the fit, is our extension. The residuals are
-    divided by sqrt(1 - h) as in [5] and [9]. The wild scheme is the
-    resampling of [9] §7, named the wild bootstrap in [10]; its Rademacher
-    weights are the choice of [7], not the two-point weights of [10], and they
-    meet the mean-0, variance-1 condition of [9]. The argument that resampling
-    echoes breaks the sampling of the beat is ours (see "Uncertainty" above),
-    shown by the regression test rather than taken from these sources.
-    1.4826 * MAD follows [11].
+    leverages from the Jacobian at the fit, is our extension. For the residual
+    scheme the residuals are divided by sqrt(1 - h) and then centred, as in
+    [5] (Davison and Hinkley's Alg. 6.3); the wild scheme's r / sqrt(1 - w)
+    is that of [9] §7. The wild scheme is the resampling of [9] §7, named the
+    wild bootstrap in [10]; it uses Rademacher (±1) weights, as used by [7],
+    not the two-point weights of [10], and they meet the mean-0, variance-1
+    condition of [9]. The argument that resampling echoes breaks the sampling
+    of the beat is ours (see "Uncertainty" above), shown by the regression
+    test rather than taken from these sources. 1.4826 * MAD follows [11]; [13]
+    would take the plain standard deviation instead (see
+    :data:`BOOTSTRAP_SD_RATIO_LIMIT` for why the robust value is reported).
 """
 
 from dataclasses import dataclass
@@ -233,7 +308,11 @@ from scipy.signal import lombscargle
 __all__ = [
     "ALIAS_AMBIGUITY_SIGMAS",
     "DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE",
+    "BOOTSTRAP_REJECTED_LIMIT",
+    "BOOTSTRAP_SD_RATIO_LIMIT",
     "MAD_TO_SD",
+    "MIN_ECHOES_BOOTSTRAP",
+    "MIN_ECHOES_FIT",
     "R_SQUARED_THRESHOLD",
     "RANDOM_SEED",
     "BootstrapScheme",
@@ -267,7 +346,41 @@ of the module).
 """
 
 _LEVERAGE_MAX: float = 0.99
-"""Upper limit on a leverage value, so that 1 / sqrt(1 - h) stays finite."""
+"""Upper limit on a leverage value, so that 1 / sqrt(1 - h) stays finite.
+
+A design choice, not taken from a source: any value below 1 keeps the
+adjustment finite, and 0.99 caps it at a factor of 10. With 32 echoes and six
+parameters the leverages sum to 6 and none comes near the cap
+(``test_leverages_sum_to_parameter_count``).
+"""
+
+MIN_ECHOES_FIT: int = 6
+"""Fewest echoes accepted for a fit: one per parameter of the signal model."""
+
+MIN_ECHOES_BOOTSTRAP: int = 7
+"""Fewest echoes accepted for ``method="bootstrap"``.
+
+With only as many echoes as parameters the fit passes through every echo, the
+residuals are zero and the bootstrap would report no spread at all.
+"""
+
+BOOTSTRAP_SD_RATIO_LIMIT: float = 1.5
+"""Plain-to-robust SD ratio above which ``bootstrap_spread_flag`` is set.
+
+The headline bootstrap uncertainty is 1.4826 × MAD, which is robust to a tail
+of resamples on another alias branch; GUM Supplement 1 (7.6, reference [13]
+of the module) would take the plain SD. For a Gaussian bulk the two agree, so
+a plain SD more than 1.5 times the robust one shows a tail the robust value
+hides. The limit is a design choice; at n_bootstrap = 100 the ratio of the two
+estimates scatters by roughly ±15 % on well-behaved data, well inside it.
+"""
+
+BOOTSTRAP_REJECTED_LIMIT: float = 0.1
+"""Rejected fraction above which ``bootstrap_spread_flag`` is set.
+
+More than 10 % of resamples failing the fit or the R² threshold means the
+spread was summarised over a selected subset. A design choice.
+"""
 
 BootstrapScheme = Literal["residual", "wild"]
 """How :func:`fit_multiecho_thermometry` forms each bootstrap resample.
@@ -279,7 +392,13 @@ single best fit to its fitted signal.
   with replacement. Assumes the noise has the same spread at every echo.
 - ``"wild"``: multiply each echo's leverage-adjusted residual by a random
   sign (Rademacher weights). Keeps each residual at its own echo, so it
-  tolerates noise whose spread changes along the echo train.
+  tolerates noise whose spread changes along the echo train. Random signs
+  assume the noise at each echo is symmetric about zero (Wu 1986 §7(i),
+  reference [9] of the module). Magnitude noise at low SNR (Rician, near the
+  noise floor in late echoes) is not symmetric.
+
+Both schemes assume the signal model is right. Under model error they treat
+the misfit as noise (see :func:`fit_multiecho_thermometry`).
 """
 
 _DF_UPPER_BOUND: float = 1000.0
@@ -584,6 +703,36 @@ def calculate_temperature_uncertainty(
         magnetic_field_tesla, imaging_frequency_mhz
     )
     return (1.02e8 * df_uncertainty) / centre_frequency_hz
+
+
+def _check_echo_times(echo_times: NDArray[np.floating], min_echoes: int) -> None:
+    """Raise ``ValueError`` for echo times that no fit can use.
+
+    Args:
+        echo_times: Echo times in seconds, shape ``(n_echoes,)``.
+        min_echoes: Fewest echoes accepted.
+
+    Raises:
+        ValueError: If the echo times are not 1D, contain a non-finite value,
+            or number fewer than ``min_echoes``.
+    """
+    if echo_times.ndim != 1:
+        msg = f"echo_times must be 1D, got {echo_times.ndim}D."
+        raise ValueError(msg)
+    if not np.all(np.isfinite(echo_times)):
+        msg = "echo_times contains non-finite values (NaN or inf)."
+        raise ValueError(msg)
+    if echo_times.shape[0] < min_echoes:
+        msg = (
+            f"At least {min_echoes} echoes are needed, got {echo_times.shape[0]}: "
+            f"the signal model has {MIN_ECHOES_FIT} parameters"
+            + (
+                ", and the bootstrap needs residuals to resample."
+                if min_echoes > MIN_ECHOES_FIT
+                else "."
+            )
+        )
+        raise ValueError(msg)
 
 
 def _sampling_window(
@@ -1196,10 +1345,19 @@ def _fit_thermometry(
             :func:`identifiable_df_band`.
 
     Returns:
-        Tuple of (popt, pcov, r_squared) for the best fit.
+        Tuple of (popt, pcov, r_squared) for the best fit, or NaN arrays and
+        a NaN R² when the signal contains a non-finite value.
     """
     if df_bounds is None:
         df_bounds = identifiable_df_band(echo_times)
+    if not np.all(np.isfinite(signal_values)):
+        # A bad voxel in an image fit gives NaN for that fit, not an abort.
+        n_params = 6
+        return (
+            np.full(n_params, np.nan),
+            np.full((n_params, n_params), np.nan),
+            float("nan"),
+        )
     max_signal = float(np.max(signal_values))
     df_guesses = _df_start_values(
         echo_times, signal_values, df_init, df_bounds=df_bounds
@@ -1239,7 +1397,9 @@ def _refit_from(
     Starting every resample from the reference fit's parameters keeps the
     resamples in the reference fit's beat-frequency basin, so that they do not
     wander between aliases of the beat. If the reference fit failed (non-finite
-    parameters), the resample is fitted from scratch with ``df_init`` instead.
+    parameters) or the resample's signal is not finite, the resample is fitted
+    from scratch with ``df_init`` instead (which gives a NaN fit for a
+    non-finite signal).
 
     Args:
         echo_times: Echo times in seconds.
@@ -1251,7 +1411,7 @@ def _refit_from(
     Returns:
         Tuple of (popt, pcov, r_squared) for the resample.
     """
-    if not np.all(np.isfinite(start)):
+    if not (np.all(np.isfinite(start)) and np.all(np.isfinite(signal_values))):
         return _fit_thermometry(echo_times, signal_values, df_init, df_bounds)
     lower, upper = _fit_bounds(float(np.max(signal_values)), df_bounds)
     initial_guess = np.clip(start, lower, upper)
@@ -1375,12 +1535,15 @@ class _BootstrapSummary:
         rejected_fraction: Fraction of resamples rejected because their fit
             failed or their R² was below the threshold.
         accepted: Boolean mask of the accepted resamples.
+        spread_flag: Whether the summary needs inspecting; see
+            :data:`BOOTSTRAP_SD_RATIO_LIMIT` and :data:`BOOTSTRAP_REJECTED_LIMIT`.
     """
 
     robust_sd: float
     sd: float
     rejected_fraction: float
     accepted: NDArray[np.bool_]
+    spread_flag: bool
 
 
 def _summarise_bootstrap(
@@ -1411,12 +1574,16 @@ def _summarise_bootstrap(
     kept = temperatures[accepted]
     if kept.size == 0:
         return _BootstrapSummary(
-            float("nan"), float("nan"), rejected_fraction, accepted
+            float("nan"), float("nan"), rejected_fraction, accepted, True
         )
     median = float(np.median(kept))
     robust_sd = MAD_TO_SD * float(np.median(np.abs(kept - median)))
     sd = float(np.std(kept, ddof=1)) if kept.size > 1 else float("nan")
-    return _BootstrapSummary(robust_sd, sd, rejected_fraction, accepted)
+    spread_flag = bool(
+        rejected_fraction > BOOTSTRAP_REJECTED_LIMIT
+        or (np.isfinite(sd) and sd > BOOTSTRAP_SD_RATIO_LIMIT * robust_sd and sd > 0)
+    )
+    return _BootstrapSummary(robust_sd, sd, rejected_fraction, accepted, spread_flag)
 
 
 @dataclass(frozen=True)
@@ -1426,7 +1593,11 @@ class MultiEchoResult:
     Attributes:
         temperature: Estimated temperature in degrees Celsius, from the single
             best fit (for both methods).
-        temperature_uncertainty: Standard uncertainty of the temperature (°C).
+        temperature_uncertainty: Fit (statistical) component of the
+            standard uncertainty of the temperature (°C), a Type A
+            evaluation. It is not the combined standard uncertainty: it
+            excludes the calibration relation, the centre frequency, partial
+            volume and the glycol's water content (see the module notes).
             For single fits, from the covariance matrix. For bootstrap fits, a
             robust standard deviation of the bootstrap temperatures:
             1.4826 × their median absolute deviation (:data:`MAD_TO_SD`),
@@ -1456,6 +1627,12 @@ class MultiEchoResult:
             exact alias) or a failed fit.
         alias_temperature: Temperature of ``alias_df`` (°C), or ``None``.
         df_bounds: The ``(lower, upper)`` band (Hz) the Δf fit was bounded to.
+        bootstrap_spread_flag: Bootstrap only: ``True`` when the plain SD is
+            more than :data:`BOOTSTRAP_SD_RATIO_LIMIT` times the robust one,
+            or more than :data:`BOOTSTRAP_REJECTED_LIMIT` of the resamples
+            were rejected, or no resample was accepted. Then the robust
+            value hides a tail or a selection, and the resample temperatures
+            should be inspected.
     """
 
     temperature: float
@@ -1471,6 +1648,7 @@ class MultiEchoResult:
     alias_df: float | None = None
     alias_temperature: float | None = None
     df_bounds: tuple[float, float] | None = None
+    bootstrap_spread_flag: bool | None = None
 
 
 def _alias_temperature(check: _AliasCheck, centre_frequency_mhz: float) -> float | None:
@@ -1529,16 +1707,57 @@ def fit_multiecho_thermometry(
     5. Report 1.4826 × the median absolute deviation of the resample
        temperatures that pass ``r_squared_threshold``.
 
-    The echoes are not resampled. The echo times are fixed by the
-    acquisition, and the ethylene glycol beat is often close to the Nyquist
-    frequency of the echo train (about 216 Hz at a Siemens 3 T, against
-    231 Hz for 2.16 ms echo spacing). A resample that loses the echoes that
-    pin the beat can then fit an aliased frequency with an R² near 1, which
-    the R² threshold does not reject.
+    The echoes are not resampled, and each resample starts from the single
+    fit. With evenly spaced echoes a beat at Δf and one at 1/ΔTE - Δf give
+    the same magnitude samples, on the full train and on any subset of it,
+    and the ethylene glycol beat is often close to the Nyquist frequency of
+    the train (about 215 Hz for a 15 °C phantom at 123.2 MHz, against 231 Hz
+    for 2.16 ms echo spacing). Release v0.1.0 refitted each echo resample
+    from scratch, so a resample could land on the other branch with an R²
+    near 1, pass the R² threshold and inflate the spread (see the module
+    notes).
 
-    The bootstrap describes the noise around the single fit. It cannot detect
-    that the single fit itself is on an aliased branch of the beat; the
-    plausible-range bound and the alias check do that.
+    Fox and Weisberg ([5], §3.4) warn that residual resampling does not carry
+    model error into the resamples: "if the model is incorrectly specified —
+    for example, if there is unmodeled nonlinearity, non-constant error
+    variance, or outliers — these characteristics will not carry over into
+    the resampled data sets. For this reason, it may be preferable to perform
+    random-x resampling even when it makes sense to think of the model matrix
+    as fixed." This function does not follow that recommendation, because
+    here the design points are fixed and sampling-critical: the echo times
+    are set by the acquisition and are the sampling grid of an oscillation
+    near its Nyquist frequency. Resampling them (random-x, or case,
+    resampling) duplicates and drops echoes, which changes that grid and can
+    admit aliases that the full train rules out (the constructed case in
+    ``test_regression_case_resampling_aliases_residual_does_not``).
+
+    The price is the behaviour under model error. The residual bootstrap
+    resamples the misfit as if it were noise: the reported spread then
+    includes the misfit, and it does not estimate the bias that the misfit
+    causes. In a simulation (``scripts/thermometry_model_error.py``: 15 °C,
+    123.2 MHz, 32 echoes at 2.16 ms, noise SD 0.01, 40 noise realisations,
+    n_bootstrap = 100) the reported uncertainty was about 11 times the real
+    spread of the estimate for a Gaussian (inhomogeneous-field) decay
+    envelope (0.70 °C against 0.06 °C, with a bias of +0.48 °C), and about 4
+    times for a small third (water) resonance (0.20 °C against 0.05 °C, bias
+    +0.11 °C). With the correct model it was within 1.0-1.6 times the real
+    spread. ``test_misspecified_model_inflates_bootstrap_spread`` pins the
+    direction of this behaviour. Freedman's results [8] also assume p fixed
+    and n large; here n is the number of echoes (often 32) and p = 6, so the
+    bootstrap is an approximation, not an asymptotic guarantee.
+
+    The bootstrap describes the noise around the single fit. Every resample
+    is refitted from the single fit's parameters (:func:`_refit_from`), so the
+    reported uncertainty is the noise within whichever branch of the beat the
+    single fit chose. It cannot detect that the single fit itself is on an
+    aliased branch: a fit on the alias gets a tight uncertainty around the
+    wrong temperature. The plausible-range bound and the alias check below
+    do that.
+
+    The reported uncertainty is the fit (statistical) component only: see
+    "What ``temperature_uncertainty`` covers" in the module notes for what it
+    excludes (the calibration relation, the centre frequency, partial volume
+    and the water content of the glycol).
 
     Aliasing: on an echo-time grid, a beat and its aliases fit the magnitude
     data exactly as well (see the module notes). The fit is therefore bounded
@@ -1554,8 +1773,10 @@ def fit_multiecho_thermometry(
     Sources (module references): resampling centred residuals with the
     design held fixed follows [8], which treats linear models (the extension
     to this nonlinear fit is ours), with [5] and [6]; the sqrt(1 - h)
-    adjustment follows [5] and [9]; the wild scheme is that of [9] and [10],
-    with the Rademacher weights of [7]; 1.4826 follows [11].
+    adjustment of the residual scheme follows [5] (Davison and Hinkley's
+    Alg. 6.3) and that of the wild scheme [9] §7; the wild scheme is that of
+    [9] and [10], with Rademacher weights as used by [7]; 1.4826 follows
+    [11].
 
     Args:
         signal: Multi-echo magnitude signal array. Shape should be (n_echoes,).
@@ -1570,7 +1791,9 @@ def fit_multiecho_thermometry(
             - "bootstrap": Single fit, with a residual bootstrap for the
               uncertainty.
         n_bootstrap: Number of bootstrap samples (default 100).
-            Only used when method="bootstrap". Must be at least 2.
+            Only used when method="bootstrap". Must be at least 2. The
+            reported spread itself carries a sampling error of about ±12 %
+            (1σ) at 100 and about ±6 % at 400 (see reference [11]).
         r_squared_threshold: Minimum R² for accepting a fit (default 0.9).
             For bootstrap, resamples below threshold are excluded from the
             uncertainty, and their fraction is reported.
@@ -1596,8 +1819,10 @@ def fit_multiecho_thermometry(
         and the alias check.
 
     Raises:
-        ValueError: If signal and echo_times have different lengths, if both
-            or neither of ``magnetic_field_tesla`` and
+        ValueError: If signal and echo_times have different lengths, if
+            either contains a non-finite value, if there are fewer than
+            :data:`MIN_ECHOES_FIT` echoes (:data:`MIN_ECHOES_BOOTSTRAP` for
+            the bootstrap), if both or neither of ``magnetic_field_tesla`` and
             ``imaging_frequency_mhz`` are given, if ``method`` or
             ``bootstrap_scheme`` is not recognised, if ``n_bootstrap`` is
             less than 2 for the bootstrap method, or if
@@ -1668,6 +1893,12 @@ def fit_multiecho_thermometry(
         raise ValueError(msg)
     if method == "bootstrap" and n_bootstrap < 2:
         msg = f"n_bootstrap must be at least 2, got {n_bootstrap}."
+        raise ValueError(msg)
+    _check_echo_times(
+        echo_times, MIN_ECHOES_BOOTSTRAP if method == "bootstrap" else MIN_ECHOES_FIT
+    )
+    if not np.all(np.isfinite(signal)):
+        msg = "signal contains non-finite values (NaN or inf)."
         raise ValueError(msg)
     centre_frequency_mhz = (
         _centre_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz) / 1e6
@@ -1748,6 +1979,7 @@ def fit_multiecho_thermometry(
         alias_df=alias.alternative_df,
         alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
         df_bounds=df_bounds,
+        bootstrap_spread_flag=summary.spread_flag,
     )
 
 
@@ -1776,14 +2008,19 @@ class RegionThermometryResult:
             this is the inverse-variance weighted mean of voxel temperatures; for
             both region methods it is the temperature of the single fit of the
             region-mean signal.
-        temperature_uncertainty: Standard uncertainty (coverage factor
-            ``coverage_factor``) of ``temperature`` in °C. For
-            ``regionwise_bootstrap`` it is 1.4826 × the median absolute
-            deviation of the bootstrap temperatures passing the R² threshold.
+        temperature_uncertainty: Fit (statistical) component of the
+            standard uncertainty of ``temperature`` in °C, with coverage
+            factor ``coverage_factor``. It is not the combined standard
+            uncertainty: it excludes the calibration relation, the centre
+            frequency, partial volume and the glycol's water content (see the
+            module notes). For ``regionwise_bootstrap`` it is 1.4826 × the
+            median absolute deviation of the bootstrap temperatures passing
+            the R² threshold.
         coverage_factor: Coverage factor k for ``temperature_uncertainty`` (k=1).
         temperature_values: Temperature estimate from each individual fit (°C).
-        temperature_uncertainty_values: Per-fit standard uncertainty in °C,
-            derived from the fitted Δf covariance.
+        temperature_uncertainty_values: Per-fit fit (statistical) component
+            of the standard uncertainty in °C, derived from the fitted Δf
+            covariance.
         r_squared: Coefficient of determination R² for each individual fit.
         fitted_params: Fitted parameters per fit, shape ``(n_fits, 6)``.
         mean_fitted_params: Mean of ``fitted_params`` over fits passing the R²
@@ -1803,6 +2040,9 @@ class RegionThermometryResult:
         alias_temperature: Temperature (°C) of the competing alias of the
             region temperature, or ``None`` for irregular echo times or a
             failed fit.
+        bootstrap_spread_flag: ``regionwise_bootstrap`` only: as
+            :attr:`MultiEchoResult.bootstrap_spread_flag`; ``None`` for the
+            other methods.
     """
 
     region_id: int
@@ -1820,6 +2060,7 @@ class RegionThermometryResult:
     bootstrap_rejected_fraction: float | None = None
     alias_ambiguous: bool = False
     alias_temperature: float | None = None
+    bootstrap_spread_flag: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the region results."""
@@ -1843,6 +2084,7 @@ class RegionThermometryResult:
             "bootstrap_rejected_fraction": self.bootstrap_rejected_fraction,
             "alias_ambiguous": self.alias_ambiguous,
             "alias_temperature": self.alias_temperature,
+            "bootstrap_spread_flag": self.bootstrap_spread_flag,
         }
 
 
@@ -1956,6 +2198,7 @@ def fit_multiecho_thermometry_image(
     if method == "regionwise_bootstrap" and n_bootstrap < 2:
         msg = f"n_bootstrap must be at least 2, got {n_bootstrap}."
         raise ValueError(msg)
+    _check_echo_times(echo_times, MIN_ECHOES_FIT)
     centre_frequency_mhz = (
         _centre_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz) / 1e6
     )
@@ -1992,6 +2235,7 @@ def fit_multiecho_thermometry_image(
         region_uncertainty_sd: float | None = None
         region_rejected_fraction: float | None = None
         region_alias = _AliasCheck(False, None)
+        region_spread_flag: bool | None = None
 
         if method == "regionwise":
             region_signal = np.array(
@@ -2052,19 +2296,28 @@ def fit_multiecho_thermometry_image(
                 r_squared_list.append(r_squared_value)
 
             uncertainty_values = np.array(uncertainty_values_list)
+            voxel_temperatures = np.array(temperature_values_list)
+            # Failed voxel fits (NaN) carry no weight.
+            usable = (
+                np.isfinite(uncertainty_values)
+                & np.isfinite(voxel_temperatures)
+                & (uncertainty_values != 0)
+            )
             weights = np.divide(
                 1.0,
                 uncertainty_values**2,
-                where=uncertainty_values != 0,
+                where=usable,
                 out=np.zeros_like(uncertainty_values),
             )
-            region_temperature = float(
-                np.average(np.array(temperature_values_list), weights=weights)
-            )
             weight_sum = float(np.sum(weights))
-            region_uncertainty = (
-                float(np.sqrt(1.0 / weight_sum)) if weight_sum > 0 else float("nan")
-            )
+            if weight_sum > 0:
+                region_temperature = float(
+                    np.sum(weights[usable] * voxel_temperatures[usable]) / weight_sum
+                )
+                region_uncertainty = float(np.sqrt(1.0 / weight_sum))
+            else:
+                region_temperature = float("nan")
+                region_uncertainty = float("nan")
             region_check = _check_alias(
                 float(
                     calculate_df_from_temperature(
@@ -2140,6 +2393,7 @@ def fit_multiecho_thermometry_image(
                 df_bounds,
                 sampling,
             )
+            region_spread_flag = summary.spread_flag
             temperature_map[region_mask] = region_temperature
 
         r_squared = np.array(r_squared_list)
@@ -2169,6 +2423,7 @@ def fit_multiecho_thermometry_image(
                 alias_temperature=_alias_temperature(
                     region_alias, centre_frequency_mhz
                 ),
+                bootstrap_spread_flag=region_spread_flag,
             )
         )
 
