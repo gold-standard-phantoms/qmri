@@ -84,10 +84,10 @@ Aliasing of the beat frequency:
     Two constraints use this:
 
     - ``plausible_temperature_range`` (default
-      :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE`, 273–416 K, the stated
-      validity range of the calibration; see [3]) is converted to a Δf band
-      through the calibration and the centre frequency, and the fit is
-      bounded to it. ``None`` switches it off, and the fit is bounded to the
+      :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE`, 273–416 K, the range for
+      which [2] gives the calibration, also stated by [3]) is converted to a
+      Δf band through the calibration and the centre frequency, and the fit
+      is bounded to it. ``None`` switches it off, and the fit is bounded to the
       identifiable band $[0, 1/(2g)]$ instead.
     - Every fit is checked for an alias it cannot exclude. If an alias of the
       fitted Δf lies inside the band (possible when the band crosses a fold,
@@ -294,9 +294,10 @@ DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE: tuple[float, float] = (
 )
 """Default plausible temperature range (°C): 273-416 K, about 0 to 143 °C.
 
-The range over which the ethylene glycol calibration is stated to be
-well characterised (reference [3] of the module, citing Van Geet 1968 and
-[4]). The beat-frequency fit is bounded to the corresponding Δf band.
+The range for which Ammann et al. 1982 give the ethylene glycol calibration,
+"between 273 and 416 K" (p. 321; reference [2] of the module). Spees et al.
+2012 ([3]) also state it, citing Van Geet 1968 ([4]) and [2]. The
+beat-frequency fit is bounded to the corresponding Δf band.
 """
 
 ALIAS_AMBIGUITY_SIGMAS: float = 2.0
@@ -1585,10 +1586,10 @@ def fit_multiecho_thermometry(
             the phantom can plausibly be at. The Δf fit is bounded to the
             corresponding band through the calibration and the centre
             frequency. Default :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE`
-            (273-416 K, the calibration's stated validity range); pass a
-            tighter range where the phantom temperature is better known, or
-            ``None`` to bound the fit to the identifiable band of the echo
-            times instead.
+            (273-416 K, the range Ammann et al. 1982 give for the
+            calibration); pass a tighter range where the phantom temperature
+            is better known, or ``None`` to bound the fit to the identifiable
+            band of the echo times instead.
 
     Returns:
         MultiEchoResult containing temperature, uncertainty, fit parameters

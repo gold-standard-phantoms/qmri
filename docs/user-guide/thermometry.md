@@ -201,9 +201,10 @@ pinning the beat can fit an aliased frequency with an R² near 1.
 
     - **Plausible range.** The fit is bounded to the beat frequencies of
       `plausible_temperature_range`, by default 273–416 K (about 0 to
-      143 °C), the range over which the calibration is stated to be well
-      characterised. Pass a tighter `(low, high)` range in °C where the
-      phantom temperature is better known, or `None` to bound the fit to the
+      143 °C), the range for which Ammann et al. (reference 2) give the
+      calibration; Spees et al. (reference 3) also state it. Pass a
+      tighter `(low, high)` range in °C where the phantom temperature is
+      better known, or `None` to bound the fit to the
       band the echo times can identify (`identifiable_df_band`) instead:
       [0, 1/(2ΔTE)] for one train.
     - **Alias check.** Every result carries `alias_ambiguous` and
