@@ -79,7 +79,10 @@ def thermometry() -> None:
     "field_strength",
     type=float,
     default=None,
-    help="Magnetic field strength in Tesla. Overrides JSON sidecar detection.",
+    help=(
+        "Actual magnetic field strength in Tesla, not the nominal one (a Siemens "
+        "'3 T' scanner runs at about 2.89 T). Overrides JSON sidecar detection."
+    ),
 )
 @click.option(
     "-o",
@@ -117,6 +120,8 @@ def multiecho(
     The temperature calibration is specific to ethylene glycol. The magnetic
     field strength is read from a JSON sidecar (``ImagingFrequency`` or
     ``MagneticFieldStrength``) unless ``--field-strength`` is given.
+    ``ImagingFrequency`` is preferred: ``MagneticFieldStrength`` and a nominal
+    ``--field-strength 3.0`` can read ethylene glycol several degrees warm.
 
     \b
     Examples:
@@ -128,7 +133,7 @@ def multiecho(
         qmri thermometry multiecho block1.nii.gz block2.nii.gz \
             -e te1.txt -e te2.txt -s labels.nii.gz \
             --method regionwise_bootstrap --n-bootstrap 200 \
-            --field-strength 3.0 -o results/
+            --field-strength 2.89 -o results/
     """
     from qmri.pipelines.thermometry import run_multiecho_thermometry
 

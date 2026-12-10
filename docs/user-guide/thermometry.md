@@ -127,7 +127,53 @@ class MultiEchoResult:
     r_squared: float                # Coefficient of determination
     fitted_params: NDArray          # All fitted parameters
     n_bootstrap: int | None         # Number of bootstrap samples (if used)
+    # Bootstrap only (None for method="single"):
+    temperature_uncertainty_sd: float | None    # plain SD of bootstrap temperatures
+    bootstrap_rejected_fraction: float | None   # fraction below the R² threshold
+    bootstrap_temperatures: NDArray | None      # accepted bootstrap temperatures
 ```
+
+### Field Strength and Centre Frequency
+
+The calibration needs the scanner's actual centre frequency, $f_0 = \gamma B_0$.
+Pass the DICOM `ImagingFrequency` (MHz) as `imaging_frequency_mhz` where you
+have it; no gyromagnetic ratio is then needed. `magnetic_field_tesla` still
+works, but it must be the actual field, not the nominal one. A Siemens "3 T"
+scanner runs at about 2.89 T (about 123.2 MHz). On one UK Biobank Siemens data
+set (2025-10-17), passing the nominal 3.0 T read the ethylene glycol 18.9 °C
+against 12.6 °C with the centre frequency. That 6 °C gap is an observed example;
+the error depends on the scanner and the temperature.
+
+```python
+result = multiecho.fit_multiecho_thermometry(
+    signal, echo_times, imaging_frequency_mhz=123.2, method="bootstrap"
+)
+```
+
+### Bootstrap Uncertainty
+
+`method="bootstrap"` reports the temperature of the single best fit, and a
+residual bootstrap for its uncertainty. Each resample keeps the measured echo
+times: it is the fitted signal plus resampled, leverage-adjusted residuals of
+the fit, and it is refitted from the single fit's parameters. The uncertainty is
+1.4826 × the median absolute deviation of the resample temperatures that pass the
+R² threshold, a standard deviation that is robust to outliers. The plain standard
+deviation and the fraction of rejected resamples are also reported.
+`bootstrap_scheme="wild"` multiplies each echo's residual by a random sign
+instead, which tolerates noise whose spread changes along the echo train.
+
+The echoes themselves are not resampled. The beat often sits close to the
+Nyquist frequency of the echo train (about 216 Hz at a Siemens 3 T, against
+231 Hz for 32 echoes at 2.16 ms spacing), so a resample that drops the echoes
+pinning the beat can fit an aliased frequency with an R² near 1.
+
+!!! warning "Uniform echo spacing cannot tell Δf from 1/ΔTE − Δf"
+    With evenly spaced echoes, a beat at Δf and one at 1/ΔTE − Δf give the
+    same magnitude samples (the phase term absorbs the difference). Near the
+    Nyquist frequency both lie in the plausible range: at 2.16 ms spacing and
+    123.2 MHz, 215 Hz (15 °C) and 248 Hz (about −12 °C) fit equally well.
+    Check that the fitted temperature is physically plausible. The bootstrap
+    describes the noise around the single fit and cannot detect this.
 
 ### Fit Quality Assessment
 
@@ -182,7 +228,7 @@ The `method` argument selects how each region is summarised:
 |--------|-----------|
 | `regionwise` | Fit the mean signal of each region once; uncertainty from the fitted Δf covariance. Fastest. |
 | `voxelwise` | Fit every voxel independently; region summary is the inverse-variance weighted mean of voxel temperatures. |
-| `regionwise_bootstrap` | Resample region voxels with replacement, fit each sample's mean signal, and summarise with the mean and standard deviation over samples passing the R² threshold. |
+| `regionwise_bootstrap` | Fit the region-mean signal once and report that temperature. For the uncertainty, resample region voxels with replacement, refit each sample's mean signal from the single fit's parameters, and report 1.4826 × the median absolute deviation over samples passing the R² threshold. Treats voxels as independent, so spatially correlated noise makes it underestimate the uncertainty. |
 
 Each entry in the returned list is a `RegionThermometryResult` with per-fit
 temperatures, uncertainties, R² values and fitted parameters, plus a

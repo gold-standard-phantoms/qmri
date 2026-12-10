@@ -345,10 +345,8 @@ class TestFitMultiechoThermometry:
     def test_fit_bootstrap_method(self) -> None:
         """Test bootstrap fit method returns valid structure.
 
-        Note: Bootstrap resampling of time points for a single signal is
-        less meaningful than bootstrap over voxels (as in the original
-        regionwise_bootstrap method). This test primarily checks that
-        the bootstrap method runs without error and returns valid results.
+        The bootstrap resamples residuals at the fixed echo times; the
+        statistical behaviour is tested in TestResidualBootstrap.
         """
         b0 = 3.0
         temperature_true = 25.0
@@ -824,3 +822,373 @@ class TestFitMultiEchoThermometryImage:
                 b0,
                 method="nonsense",  # type: ignore[arg-type]
             )
+
+
+# --- Residual bootstrap and centre-frequency input -------------------------------
+
+# A Siemens "3 T" scanner: ImagingFrequency about 123.2 MHz, B0 about 2.89 T.
+SIEMENS_3T_MHZ = 123.2
+# 32 echoes at 2.16 ms spacing: the Nyquist frequency of the train is 231 Hz.
+ECHO_SPACING_S = 2.16e-3
+NEAR_NYQUIST_ECHO_TIMES = 1.0e-3 + ECHO_SPACING_S * np.arange(32)
+# At 15 °C and 123.2 MHz the ethylene glycol beat is about 215 Hz.
+NEAR_NYQUIST_TEMPERATURE = 15.0
+NOISE_SD = 0.01  # against a peak signal of 1.5, as in an ROI-mean signal
+
+
+def _near_nyquist_params() -> np.ndarray:
+    """Return true model parameters for the near-Nyquist test case."""
+    df = multiecho.calculate_df_from_temperature(
+        NEAR_NYQUIST_TEMPERATURE, imaging_frequency_mhz=SIEMENS_3T_MHZ
+    )
+    return np.array([1.0, 0.5, 20.0, 25.0, float(df), 30.0])
+
+
+def _case_resampling_temperatures(
+    echo_times: np.ndarray, signal: np.ndarray, n_bootstrap: int, seed: int
+) -> np.ndarray:
+    """Reproduce the former echo (case) resampling bootstrap.
+
+    Echoes are drawn with replacement, sorted, and refitted from scratch with the
+    default multistart. Returns the temperatures of resamples passing the default
+    R² threshold.
+    """
+    rng = np.random.default_rng(seed)
+    temperatures = []
+    for _ in range(n_bootstrap):
+        indices = np.sort(rng.choice(echo_times.size, size=echo_times.size))
+        popt, _, r_squared = multiecho._fit_thermometry(
+            echo_times[indices], signal[indices], "multistart"
+        )
+        if r_squared >= multiecho.R_SQUARED_THRESHOLD:
+            temperatures.append(
+                float(
+                    multiecho.calculate_temperature_from_df(
+                        popt[4], imaging_frequency_mhz=SIEMENS_3T_MHZ
+                    )
+                )
+            )
+    return np.array(temperatures)
+
+
+class TestResidualBootstrap:
+    """Tests for the residual bootstrap of fit_multiecho_thermometry."""
+
+    def test_known_answer_at_realistic_snr(self) -> None:
+        """The reported temperature is the single fit, and it recovers the truth."""
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+        signal = clean + np.random.default_rng(101).normal(0, NOISE_SD, clean.shape)
+
+        single = multiecho.fit_multiecho_thermometry(
+            signal, NEAR_NYQUIST_ECHO_TIMES, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        bootstrap = multiecho.fit_multiecho_thermometry(
+            signal,
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            method="bootstrap",
+            n_bootstrap=100,
+        )
+
+        assert abs(single.temperature - NEAR_NYQUIST_TEMPERATURE) < 0.5
+        # The bootstrap reports the single fit, not a mean of resamples.
+        assert bootstrap.temperature == single.temperature
+        assert bootstrap.df == single.df
+        assert bootstrap.r_squared == single.r_squared
+        assert_allclose(bootstrap.fitted_params, single.fitted_params)
+        # The truth lies within a few standard uncertainties.
+        assert bootstrap.temperature_uncertainty > 0
+        assert (
+            abs(bootstrap.temperature - NEAR_NYQUIST_TEMPERATURE)
+            < 4 * bootstrap.temperature_uncertainty
+        )
+
+    def test_bootstrap_summary_fields(self) -> None:
+        """Bootstrap results carry the plain SD, rejected fraction and samples."""
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+        signal = clean + np.random.default_rng(102).normal(0, NOISE_SD, clean.shape)
+
+        result = multiecho.fit_multiecho_thermometry(
+            signal,
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            method="bootstrap",
+            n_bootstrap=50,
+        )
+
+        assert result.n_bootstrap == 50
+        assert result.bootstrap_rejected_fraction is not None
+        assert 0.0 <= result.bootstrap_rejected_fraction <= 1.0
+        assert result.bootstrap_temperatures is not None
+        n_accepted = round(50 * (1 - result.bootstrap_rejected_fraction))
+        assert result.bootstrap_temperatures.shape == (n_accepted,)
+        temps = result.bootstrap_temperatures
+        robust_sd = multiecho.MAD_TO_SD * np.median(np.abs(temps - np.median(temps)))
+        assert_allclose(result.temperature_uncertainty, robust_sd)
+        assert result.temperature_uncertainty_sd is not None
+        assert_allclose(result.temperature_uncertainty_sd, np.std(temps, ddof=1))
+
+        single = multiecho.fit_multiecho_thermometry(
+            signal, NEAR_NYQUIST_ECHO_TIMES, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        assert single.temperature_uncertainty_sd is None
+        assert single.bootstrap_rejected_fraction is None
+        assert single.bootstrap_temperatures is None
+
+    def test_regression_case_resampling_aliases_residual_does_not(self) -> None:
+        """Regression test: echo resampling aliases; the residual bootstrap does not.
+
+        32 echoes at 2.16 ms spacing put the Nyquist frequency at 231 Hz, just
+        above the 215 Hz beat. Resampling the echoes drops the ones that pin the
+        beat, and resamples fit an aliased frequency with an R² that passes the
+        threshold, so the spread explodes. The residual bootstrap must instead
+        match the empirical spread of the estimator over independent noise
+        realisations (fitted from the true parameters, so that the reference
+        measures the noise and not the separate question of which alias branch
+        a fit lands on).
+        """
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+
+        # Empirical truth: SD of fitted temperatures over noise realisations.
+        rng = np.random.default_rng(20261210)
+        empirical = []
+        for _ in range(200):
+            noisy = clean + rng.normal(0, NOISE_SD, clean.shape)
+            popt, _, _ = multiecho.lsq_fit_thermometry_signal_model(
+                NEAR_NYQUIST_ECHO_TIMES, noisy, list(params)
+            )
+            empirical.append(
+                float(
+                    multiecho.calculate_temperature_from_df(
+                        popt[4], imaging_frequency_mhz=SIEMENS_3T_MHZ
+                    )
+                )
+            )
+        empirical_sd = float(np.std(empirical, ddof=1))
+
+        signal = clean + np.random.default_rng(101).normal(0, NOISE_SD, clean.shape)
+        residual = multiecho.fit_multiecho_thermometry(
+            signal,
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            method="bootstrap",
+            n_bootstrap=200,
+        )
+        case_temperatures = _case_resampling_temperatures(
+            NEAR_NYQUIST_ECHO_TIMES, signal, n_bootstrap=100, seed=1
+        )
+        case_sd = float(np.std(case_temperatures, ddof=1))
+
+        # The old scheme: aliased resamples pass the R² filter, the spread explodes.
+        assert case_sd > 10 * empirical_sd
+        assert np.max(np.abs(case_temperatures - NEAR_NYQUIST_TEMPERATURE)) > 20.0
+        # The residual bootstrap: within a factor of 2 of the empirical SD,
+        # with no resample on another alias branch.
+        ratio = residual.temperature_uncertainty / empirical_sd
+        assert 0.5 < ratio < 2.0
+        assert residual.bootstrap_temperatures is not None
+        assert np.all(
+            np.abs(residual.bootstrap_temperatures - residual.temperature) < 5.0
+        )
+
+    def test_wild_scheme_matches_empirical_spread(self) -> None:
+        """The wild (Rademacher) bootstrap gives a spread like the residual one."""
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+        signal = clean + np.random.default_rng(101).normal(0, NOISE_SD, clean.shape)
+        common = {
+            "imaging_frequency_mhz": SIEMENS_3T_MHZ,
+            "method": "bootstrap",
+            "n_bootstrap": 100,
+        }
+        residual = multiecho.fit_multiecho_thermometry(
+            signal,
+            NEAR_NYQUIST_ECHO_TIMES,
+            **common,  # type: ignore[arg-type]
+        )
+        wild = multiecho.fit_multiecho_thermometry(
+            signal,
+            NEAR_NYQUIST_ECHO_TIMES,
+            bootstrap_scheme="wild",
+            **common,  # type: ignore[arg-type]
+        )
+        assert wild.temperature == residual.temperature
+        ratio = wild.temperature_uncertainty / residual.temperature_uncertainty
+        assert 0.5 < ratio < 2.0
+
+    def test_invalid_bootstrap_arguments_raise(self) -> None:
+        """Unknown methods and schemes, and too few resamples, raise ValueError."""
+        signal = multiecho.thermometry_signal_model(
+            NEAR_NYQUIST_ECHO_TIMES, *_near_nyquist_params()
+        )
+        with pytest.raises(ValueError, match="Unknown method"):
+            multiecho.fit_multiecho_thermometry(
+                signal,
+                NEAR_NYQUIST_ECHO_TIMES,
+                3.0,
+                method="nonsense",  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="Unknown bootstrap_scheme"):
+            multiecho.fit_multiecho_thermometry(
+                signal,
+                NEAR_NYQUIST_ECHO_TIMES,
+                3.0,
+                method="bootstrap",
+                bootstrap_scheme="cases",  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="n_bootstrap"):
+            multiecho.fit_multiecho_thermometry(
+                signal, NEAR_NYQUIST_ECHO_TIMES, 3.0, method="bootstrap", n_bootstrap=1
+            )
+
+    def test_leverages_sum_to_parameter_count(self) -> None:
+        """The leverages are a hat-matrix diagonal: they sum to the rank (6)."""
+        leverage = multiecho._leverages(NEAR_NYQUIST_ECHO_TIMES, _near_nyquist_params())
+        assert leverage.shape == NEAR_NYQUIST_ECHO_TIMES.shape
+        assert np.all((leverage >= 0) & (leverage <= 1))
+        assert_allclose(np.sum(leverage), 6.0, rtol=1e-4)
+
+
+class TestCentreFrequencyInput:
+    """Tests for giving the scanner centre frequency instead of B0."""
+
+    def test_conversions_match_b0_input(self) -> None:
+        """ImagingFrequency input matches B0 input when B0 = f0 / γ."""
+        b0 = SIEMENS_3T_MHZ * 1e6 / GAMMA_H
+        temperatures = np.array([5.0, 15.0, 25.0, 40.0])
+
+        df_b0 = multiecho.calculate_df_from_temperature(temperatures, b0)
+        df_f0 = multiecho.calculate_df_from_temperature(
+            temperatures, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        assert_allclose(df_f0, df_b0, rtol=1e-12)
+        assert_allclose(
+            multiecho.calculate_temperature_from_df(
+                df_f0, imaging_frequency_mhz=SIEMENS_3T_MHZ
+            ),
+            multiecho.calculate_temperature_from_df(df_b0, b0),
+            rtol=1e-12,
+        )
+        assert_allclose(
+            multiecho.calculate_temperature_uncertainty(
+                1.0, imaging_frequency_mhz=SIEMENS_3T_MHZ
+            ),
+            multiecho.calculate_temperature_uncertainty(1.0, b0),
+            rtol=1e-12,
+        )
+
+    def test_conversion_needs_no_gyromagnetic_ratio(self) -> None:
+        """T = 193.35 - 1.02e8 |Δf| / f0, with f0 in Hz."""
+        temperature = multiecho.calculate_temperature_from_df(
+            216.0, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        assert_allclose(temperature, 193.35 - 1.02e8 * 216.0 / 123.2e6, rtol=1e-12)
+
+    def test_fit_matches_b0_input(self) -> None:
+        """Single and bootstrap fits agree between the two inputs."""
+        b0 = SIEMENS_3T_MHZ * 1e6 / GAMMA_H
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+        signal = clean + np.random.default_rng(103).normal(0, NOISE_SD, clean.shape)
+        for method in ("single", "bootstrap"):
+            from_b0 = multiecho.fit_multiecho_thermometry(
+                signal, NEAR_NYQUIST_ECHO_TIMES, b0, method=method, n_bootstrap=20
+            )
+            from_f0 = multiecho.fit_multiecho_thermometry(
+                signal,
+                NEAR_NYQUIST_ECHO_TIMES,
+                imaging_frequency_mhz=SIEMENS_3T_MHZ,
+                method=method,
+                n_bootstrap=20,
+            )
+            assert_allclose(from_f0.temperature, from_b0.temperature, rtol=1e-10)
+            assert_allclose(
+                from_f0.temperature_uncertainty,
+                from_b0.temperature_uncertainty,
+                rtol=1e-8,
+            )
+
+    def test_nominal_field_reads_warm(self) -> None:
+        """Passing a nominal 3.0 T for a 2.89 T scanner reads EG warm."""
+        df = multiecho.calculate_df_from_temperature(
+            12.6, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        nominal = multiecho.calculate_temperature_from_df(df, 3.0)
+        assert nominal > 12.6 + 5.0
+
+    def test_image_fit_matches_b0_input(self) -> None:
+        """The image fit accepts the centre frequency too."""
+        b0 = SIEMENS_3T_MHZ * 1e6 / GAMMA_H
+        echo_times = np.linspace(0.001, 0.024, 24)
+        signal, segmentation = _make_segmented_volume({1: 25.0}, echo_times, b0)
+        _, from_b0 = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, b0
+        )
+        _, from_f0 = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        assert_allclose(from_f0[0].temperature, from_b0[0].temperature, rtol=1e-10)
+        assert_allclose(from_f0[0].temperature, 25.0, atol=0.5)
+
+    @pytest.mark.parametrize(
+        ("magnetic_field_tesla", "imaging_frequency_mhz"),
+        [(None, None), (2.89, 123.2), (0.0, None), (None, -1.0)],
+    )
+    def test_exactly_one_positive_input(
+        self,
+        magnetic_field_tesla: float | None,
+        imaging_frequency_mhz: float | None,
+    ) -> None:
+        """Both, neither, or a non-positive frequency input raise ValueError."""
+        with pytest.raises(ValueError):
+            multiecho.calculate_temperature_from_df(
+                200.0,
+                magnetic_field_tesla,
+                imaging_frequency_mhz=imaging_frequency_mhz,
+            )
+
+
+class TestRegionwiseBootstrap:
+    """Tests for the regionwise_bootstrap analysis method."""
+
+    def test_reports_region_mean_fit_and_robust_spread(self) -> None:
+        """The value is the region-mean fit; the spread is a robust SD."""
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+        rng = np.random.default_rng(104)
+        signal = clean + rng.normal(0, 0.05, (4, 4, 2, clean.size))
+        segmentation = np.ones((4, 4, 2), dtype=np.float64)
+        b0 = SIEMENS_3T_MHZ * 1e6 / GAMMA_H
+
+        _, (regionwise,) = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, NEAR_NYQUIST_ECHO_TIMES, b0, method="regionwise"
+        )
+        _, (bootstrap,) = multiecho.fit_multiecho_thermometry_image(
+            signal,
+            segmentation,
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            method="regionwise_bootstrap",
+            n_bootstrap=50,
+        )
+
+        # Same region mean up to summation order, so the same fit.
+        assert_allclose(bootstrap.temperature, regionwise.temperature, rtol=1e-6)
+        assert_allclose(bootstrap.temperature, NEAR_NYQUIST_TEMPERATURE, atol=0.5)
+        passing = bootstrap.r_squared >= multiecho.R_SQUARED_THRESHOLD
+        temps = bootstrap.temperature_values[passing]
+        robust_sd = multiecho.MAD_TO_SD * np.median(np.abs(temps - np.median(temps)))
+        assert_allclose(bootstrap.temperature_uncertainty, robust_sd)
+        assert bootstrap.temperature_uncertainty > 0
+        assert bootstrap.temperature_uncertainty_sd is not None
+        assert bootstrap.bootstrap_rejected_fraction is not None
+        assert 0.0 <= bootstrap.bootstrap_rejected_fraction <= 1.0
+        # No sample wanders onto another alias branch.
+        assert np.all(np.abs(temps - bootstrap.temperature) < 5.0)
+        payload = bootstrap.to_dict()
+        assert "temperature_uncertainty_sd" in payload
+        assert "bootstrap_rejected_fraction" in payload
+        assert regionwise.temperature_uncertainty_sd is None

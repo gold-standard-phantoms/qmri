@@ -240,7 +240,7 @@ qmri thermometry multiecho INPUT_NIFTI... -e ECHO_TIMES -s SEGMENTATION -o OUTPU
 | `--method` | `regionwise` / `voxelwise` / `regionwise_bootstrap` | `regionwise` | Analysis method. |
 | `--n-bootstrap` | INT | 100 | Number of bootstrap iterations (`regionwise_bootstrap` only). |
 | `--df-init` | `multistart` / `fixed` / `lombscargle` | `multistart` | Frequency starting-value strategy for the fit (see below). |
-| `-b`, `--field-strength` | FLOAT | None | Magnetic field strength in Tesla. Overrides JSON sidecar detection. |
+| `-b`, `--field-strength` | FLOAT | None | Actual magnetic field strength in Tesla, not the nominal one (a Siemens "3 T" scanner runs at about 2.89 T). Overrides JSON sidecar detection. |
 | `-o`, `--output-dir` | PATH | Directory of the first input image | Output directory. |
 | `--output-prefix` | STRING | Stem of the first input image | Output filename prefix. |
 
@@ -251,9 +251,11 @@ qmri thermometry multiecho INPUT_NIFTI... -e ECHO_TIMES -s SEGMENTATION -o OUTPU
   comes from the fitted frequency-difference covariance.
 - **voxelwise**: Fit each voxel independently; the region summary is an
   inverse-variance weighted mean of the voxel temperatures.
-- **regionwise_bootstrap**: Resample region voxels with replacement, fit each
-  sample's mean signal, and summarise with the mean and standard deviation over
-  samples passing the R² threshold.
+- **regionwise_bootstrap**: Fit the mean signal within each region once and
+  report that temperature. For the uncertainty, resample region voxels with
+  replacement, refit each sample's mean signal from the single fit's parameters,
+  and report 1.4826 × the median absolute deviation (a robust standard
+  deviation) over samples passing the R² threshold.
 
 #### Frequency Starting Values (`--df-init`)
 
@@ -279,6 +281,11 @@ magnetic field strength $B_0$. Unless `--field-strength` is given, $B_0$ is read
 from a JSON sidecar next to the first input image, using `ImagingFrequency`
 (divided by the proton gyromagnetic ratio) or `MagneticFieldStrength`.
 
+`ImagingFrequency` is the scanner's actual centre frequency and is preferred.
+`MagneticFieldStrength`, and a `--field-strength` of 3.0, are usually the nominal
+field: a Siemens "3 T" scanner runs at about 2.89 T (about 123.2 MHz), and on one
+UK Biobank data set the nominal 3.0 T read ethylene glycol about 6 °C warm.
+
 #### Output
 
 - A temperature-map NIfTI (°C) co-located with the segmentation.
@@ -295,7 +302,7 @@ qmri thermometry multiecho echoes.nii.gz -e echo_times.txt \
 qmri thermometry multiecho block1.nii.gz block2.nii.gz \
     -e te1.txt -e te2.txt -s labels.nii.gz \
     --method regionwise_bootstrap --n-bootstrap 200 \
-    --field-strength 3.0 -o results/
+    --field-strength 2.89 -o results/
 ```
 
 ---

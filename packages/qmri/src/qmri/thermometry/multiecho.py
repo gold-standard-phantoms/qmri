@@ -23,7 +23,31 @@ Theory:
 
     For ethylene glycol, the frequency difference is related to temperature by:
 
-    $$T[°C] = 193.35 - 1.02 \times 10^8 \cdot \frac{|\Delta f_{12}|}{\gamma B_0}$$
+    $$T[°C] = 193.35 - 1.02 \times 10^8 \cdot \frac{|\Delta f_{12}|}{f_0}$$
+
+    where $f_0 = \gamma B_0$ is the scanner's proton centre frequency in Hz.
+
+Field strength and centre frequency:
+    The calibration needs the *actual* centre frequency, not the nominal field
+    strength. Pass the scanner centre frequency (DICOM ``ImagingFrequency``,
+    tag (0018,0084), in MHz) as ``imaging_frequency_mhz`` where it is known;
+    it is the recommended input, because no gyromagnetic ratio is then needed.
+    ``magnetic_field_tesla`` is kept for compatibility. For example, a Siemens
+    "3 T" scanner runs at about 2.89 T (an ``ImagingFrequency`` of about
+    123.2 MHz). Passing the nominal 3.0 T reads ethylene glycol warm: on one
+    UK Biobank Siemens data set (2025-10-17) the reading was 18.9 °C with
+    3.0 T and 12.6 °C with the centre frequency, about 6 °C apart. The size of
+    the error depends on the scanner and on the temperature, so treat that
+    figure as an observed example, not as a constant correction.
+
+Uncertainty:
+    ``method="bootstrap"`` estimates the uncertainty with a residual bootstrap
+    over the fixed echo times (see :func:`fit_multiecho_thermometry`). It does
+    not resample echoes: the echo times are fixed by the acquisition, and the
+    signal beats near the Nyquist frequency of a typical echo train (about
+    216 Hz at a Siemens 3 T against 231 Hz for a 2.16 ms echo spacing), so a
+    resample that loses the echoes pinning the beat can fit an aliased
+    frequency with an R² close to 1.
 
 References:
     .. [1] Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. (2010),
@@ -35,6 +59,14 @@ References:
            methanol and ethylene glycol nuclear magnetic resonance thermometers.
            Analytical Chemistry 51(12): 2050-2051.
            https://doi.org/10.1021/ac50048a040
+
+    TODO(citation): confirm that [2] is the source of the ethylene glycol
+    calibration constants (193.35 °C and 1.02e8) used here. The reference is
+    believed correct but is being checked against the primary source.
+
+    TODO(citation): add the literature source for the residual bootstrap and
+    the leverage-adjusted residuals used by ``method="bootstrap"``, and for the
+    wild bootstrap with Rademacher weights (``bootstrap_scheme="wild"``).
 """
 
 from dataclasses import dataclass
@@ -48,8 +80,10 @@ from scipy.optimize import curve_fit
 from scipy.signal import lombscargle
 
 __all__ = [
+    "MAD_TO_SD",
     "R_SQUARED_THRESHOLD",
     "RANDOM_SEED",
+    "BootstrapScheme",
     "DfInitMethod",
     "MultiEchoResult",
     "RegionAnalysisMethod",
@@ -69,6 +103,29 @@ R_SQUARED_THRESHOLD: float = 0.9
 
 RANDOM_SEED: int = 840275920
 """Fixed seed for reproducibility of bootstrap sampling."""
+
+MAD_TO_SD: float = 1.4826
+"""Factor that turns a median absolute deviation into a robust standard deviation.
+
+It is 1 / Φ⁻¹(0.75), so that 1.4826 × MAD equals the standard deviation for
+normally distributed values.
+"""
+
+_LEVERAGE_MAX: float = 0.99
+"""Upper limit on a leverage value, so that 1 / sqrt(1 - h) stays finite."""
+
+BootstrapScheme = Literal["residual", "wild"]
+"""How :func:`fit_multiecho_thermometry` forms each bootstrap resample.
+
+Both schemes keep the measured echo times and add resampled residuals of the
+single best fit to its fitted signal.
+
+- ``"residual"`` (default): draw the centred, leverage-adjusted residuals
+  with replacement. Assumes the noise has the same spread at every echo.
+- ``"wild"``: multiply each echo's leverage-adjusted residual by a random
+  sign (Rademacher weights). Keeps each residual at its own echo, so it
+  tolerates noise whose spread changes along the echo train.
+"""
 
 _DF_UPPER_BOUND: float = 1000.0
 """Upper bound on the fitted frequency difference (Hz)."""
@@ -150,97 +207,212 @@ def thermometry_signal_model(
     return np.sqrt(radicand)
 
 
+def _centre_frequency_hz(
+    magnetic_field_tesla: float | None,
+    imaging_frequency_mhz: float | None,
+) -> float:
+    """Return the proton centre frequency f0 = γB0 in Hz.
+
+    Exactly one of the two inputs must be given. The centre frequency is taken
+    directly when given; otherwise it is computed from the field strength with
+    :data:`qmri.constants.GAMMA_H`.
+
+    Args:
+        magnetic_field_tesla: Magnetic field strength B0 in tesla, or ``None``.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``), or ``None``.
+
+    Returns:
+        The centre frequency in Hz.
+
+    Raises:
+        ValueError: If both or neither input is given, or if the resulting
+            frequency is not a finite positive number.
+    """
+    if (magnetic_field_tesla is None) == (imaging_frequency_mhz is None):
+        msg = "Give exactly one of magnetic_field_tesla or imaging_frequency_mhz."
+        raise ValueError(msg)
+    if imaging_frequency_mhz is not None:
+        centre_frequency_hz = float(imaging_frequency_mhz) * 1e6
+    else:
+        assert magnetic_field_tesla is not None  # guaranteed by the check above
+        centre_frequency_hz = GAMMA_H * float(magnetic_field_tesla)
+    if not np.isfinite(centre_frequency_hz) or centre_frequency_hz <= 0:
+        msg = (
+            "The centre frequency must be a finite positive number, got "
+            f"{centre_frequency_hz} Hz."
+        )
+        raise ValueError(msg)
+    return centre_frequency_hz
+
+
 def calculate_df_from_temperature(
     temperature_celsius: float | NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> float | NDArray[np.floating]:
     r"""Calculate frequency difference from temperature for ethylene glycol.
 
     Uses the empirical relationship:
 
-    $$\Delta f = \frac{(193.35 - T) \cdot \gamma \cdot B_0}{1.02 \times 10^8}$$
+    $$\Delta f = \frac{(193.35 - T) \cdot f_0}{1.02 \times 10^8}$$
 
-    This relationship is specific to ethylene glycol and should not be
-    used for other substances without recalibration.
+    where $f_0 = \gamma B_0$ is the centre frequency in Hz. This relationship
+    is specific to ethylene glycol and should not be used for other substances
+    without recalibration.
+
+    TODO(citation): confirm the source of the calibration constants (see the
+    module references).
 
     Args:
         temperature_celsius: Temperature in degrees Celsius.
-        magnetic_field_tesla: Magnetic field strength in Tesla.
+        magnetic_field_tesla: Magnetic field strength in tesla. Give this or
+            ``imaging_frequency_mhz``, not both.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``). Recommended over ``magnetic_field_tesla``;
+            see the module notes on field strength.
 
     Returns:
         Frequency difference in Hz.
+
+    Raises:
+        ValueError: If both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the frequency is not positive.
 
     Example:
         ```python
         from qmri.thermometry.multiecho import calculate_df_from_temperature
 
-        # At 37°C and 3T
-        df = calculate_df_from_temperature(37.0, 3.0)
+        # At 37°C on a scanner with a centre frequency of 123.2 MHz
+        df = calculate_df_from_temperature(37.0, imaging_frequency_mhz=123.2)
         print(f"Frequency difference: {df:.1f} Hz")
         ```
     """
-    return ((193.35 - temperature_celsius) * GAMMA_H * magnetic_field_tesla) / 1.02e8
+    centre_frequency_hz = _centre_frequency_hz(
+        magnetic_field_tesla, imaging_frequency_mhz
+    )
+    return ((193.35 - temperature_celsius) * centre_frequency_hz) / 1.02e8
 
 
 def calculate_temperature_from_df(
     df: float | NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> float | NDArray[np.floating]:
     r"""Calculate temperature from frequency difference for ethylene glycol.
 
     Uses the empirical relationship:
 
-    $$T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f|}{\gamma \cdot B_0}$$
+    $$T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f|}{f_0}$$
 
-    This relationship is specific to ethylene glycol and should not be
-    used for other substances without recalibration.
+    where $f_0 = \gamma B_0$ is the centre frequency in Hz. Since $\gamma B_0$
+    is the centre frequency, no gyromagnetic ratio is needed when
+    ``imaging_frequency_mhz`` is given. This relationship is specific to
+    ethylene glycol and should not be used for other substances without
+    recalibration.
+
+    A Siemens "3 T" scanner runs at about 2.89 T (about 123.2 MHz); passing
+    the nominal 3.0 T instead reads ethylene glycol warm (by about 6 °C on one
+    UK Biobank data set; see the module notes). Pass ``ImagingFrequency``.
+
+    TODO(citation): confirm the source of the calibration constants (see the
+    module references).
 
     Args:
         df: Frequency difference in Hz.
-        magnetic_field_tesla: Magnetic field strength in Tesla.
+        magnetic_field_tesla: Magnetic field strength in tesla. Give this or
+            ``imaging_frequency_mhz``, not both.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``). Recommended over ``magnetic_field_tesla``.
 
     Returns:
         Temperature in degrees Celsius.
+
+    Raises:
+        ValueError: If both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the frequency is not positive.
 
     Example:
         ```python
         from qmri.thermometry.multiecho import calculate_temperature_from_df
 
-        # Convert frequency difference to temperature at 3T
-        temperature = calculate_temperature_from_df(200.0, 3.0)
+        # Convert a 216 Hz frequency difference at a centre frequency of 123.2 MHz
+        temperature = calculate_temperature_from_df(216.0, imaging_frequency_mhz=123.2)
         print(f"Temperature: {temperature:.1f} °C")
         ```
     """
-    return 193.35 - (1.02e8 * np.abs(df)) / (GAMMA_H * magnetic_field_tesla)
+    centre_frequency_hz = _centre_frequency_hz(
+        magnetic_field_tesla, imaging_frequency_mhz
+    )
+    return 193.35 - (1.02e8 * np.abs(df)) / centre_frequency_hz
 
 
 def calculate_temperature_uncertainty(
     df_uncertainty: float,
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> float:
     r"""Calculate temperature uncertainty from frequency difference uncertainty.
 
     Uses uncertainty propagation:
 
-    $$u(T) = \frac{1.02 \times 10^8 \cdot u(\Delta f)}{\gamma \cdot B_0}$$
+    $$u(T) = \frac{1.02 \times 10^8 \cdot u(\Delta f)}{f_0}$$
+
+    where $f_0 = \gamma B_0$ is the centre frequency in Hz.
 
     Args:
         df_uncertainty: Uncertainty in frequency difference (Hz).
-        magnetic_field_tesla: Magnetic field strength in Tesla.
+        magnetic_field_tesla: Magnetic field strength in tesla. Give this or
+            ``imaging_frequency_mhz``, not both.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``). Recommended over ``magnetic_field_tesla``.
 
     Returns:
         Uncertainty in temperature (°C).
+
+    Raises:
+        ValueError: If both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the frequency is not positive.
 
     Example:
         ```python
         from qmri.thermometry.multiecho import calculate_temperature_uncertainty
 
-        # 1 Hz uncertainty in frequency at 3T
-        temp_uncertainty = calculate_temperature_uncertainty(1.0, 3.0)
+        # 1 Hz uncertainty in frequency at a centre frequency of 123.2 MHz
+        temp_uncertainty = calculate_temperature_uncertainty(
+            1.0, imaging_frequency_mhz=123.2
+        )
         print(f"Temperature uncertainty: {temp_uncertainty:.2f} °C")
         ```
     """
-    return (1.02e8 * df_uncertainty) / (GAMMA_H * magnetic_field_tesla)
+    centre_frequency_hz = _centre_frequency_hz(
+        magnetic_field_tesla, imaging_frequency_mhz
+    )
+    return (1.02e8 * df_uncertainty) / centre_frequency_hz
+
+
+def _fit_bounds(max_amplitude: float) -> tuple[list[float], list[float]]:
+    """Return the (lower, upper) parameter bounds of the signal-model fit.
+
+    Args:
+        max_amplitude: Largest signal value, which scales the amplitude bounds.
+
+    Returns:
+        Lower and upper bounds for [A1, A2, R2*1, R2*2, df, dphi_deg].
+    """
+    lower = [0.0, 0.0, 1e-3, 1e-3, 0.0, -360.0]
+    upper = [
+        10 * max_amplitude,
+        10 * max_amplitude,
+        1000.0,
+        1000.0,
+        _DF_UPPER_BOUND,
+        360.0,
+    ]
+    return lower, upper
 
 
 def lsq_fit_thermometry_signal_model(
@@ -288,11 +460,7 @@ def lsq_fit_thermometry_signal_model(
         print(f"R²: {r2:.4f}")
         ```
     """
-    max_amplitude = np.max(signal_values)
-    bounds = (
-        [0, 0, 1e-3, 1e-3, 0, -360],
-        [10 * max_amplitude, 10 * max_amplitude, 1000, 1000, _DF_UPPER_BOUND, 360],
-    )
+    bounds = _fit_bounds(float(np.max(signal_values)))
     try:
         popt, pcov, *_ = curve_fit(
             thermometry_signal_model,
@@ -434,21 +602,217 @@ def _fit_thermometry(
     return best
 
 
+def _refit_from(
+    echo_times: NDArray[np.floating],
+    signal_values: NDArray[np.floating],
+    start: NDArray[np.floating],
+    df_init: DfInitMethod,
+) -> tuple[NDArray[np.floating], NDArray[np.floating], float]:
+    """Refit a bootstrap resample, starting from a reference fit.
+
+    Starting every resample from the reference fit's parameters keeps the
+    resamples in the reference fit's beat-frequency basin, so that they do not
+    wander between aliases of the beat. If the reference fit failed (non-finite
+    parameters), the resample is fitted from scratch with ``df_init`` instead.
+
+    Args:
+        echo_times: Echo times in seconds.
+        signal_values: Resampled signal values.
+        start: Reference fit parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
+        df_init: Fallback frequency starting-value strategy.
+
+    Returns:
+        Tuple of (popt, pcov, r_squared) for the resample.
+    """
+    if not np.all(np.isfinite(start)):
+        return _fit_thermometry(echo_times, signal_values, df_init)
+    lower, upper = _fit_bounds(float(np.max(signal_values)))
+    initial_guess = np.clip(start, lower, upper)
+    return lsq_fit_thermometry_signal_model(
+        echo_times, signal_values, [float(value) for value in initial_guess]
+    )
+
+
+def _leverages(
+    echo_times: NDArray[np.floating],
+    params: NDArray[np.floating],
+) -> NDArray[np.float64]:
+    """Return the leverage of each echo for the fit linearised at ``params``.
+
+    The leverages are the diagonal of the hat matrix J (JᵀJ)⁻¹ Jᵀ, where J is
+    the Jacobian of :func:`thermometry_signal_model` with respect to its six
+    parameters, computed by central differences. Columns are scaled to unit
+    norm and near-zero singular values are dropped, so a parameter that the
+    data do not determine does not inflate the leverages.
+
+    Args:
+        echo_times: Echo times in seconds.
+        params: Fitted parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
+
+    Returns:
+        Leverage of each echo, clipped to ``[0, _LEVERAGE_MAX]``.
+    """
+    params = np.asarray(params, dtype=np.float64)
+    jacobian = np.empty((echo_times.shape[0], params.shape[0]), dtype=np.float64)
+    for index in range(params.shape[0]):
+        step = 1e-6 * max(abs(float(params[index])), 1.0)
+        upper = params.copy()
+        lower = params.copy()
+        upper[index] += step
+        lower[index] -= step
+        jacobian[:, index] = (
+            thermometry_signal_model(echo_times, *upper)
+            - thermometry_signal_model(echo_times, *lower)
+        ) / (2 * step)
+    norms = np.linalg.norm(jacobian, axis=0)
+    jacobian = jacobian[:, norms > 0] / norms[norms > 0]
+    if jacobian.shape[1] == 0:
+        return np.zeros(echo_times.shape[0], dtype=np.float64)
+    left, singular, _ = np.linalg.svd(jacobian, full_matrices=False)
+    tolerance = singular[0] * max(jacobian.shape) * np.finfo(np.float64).eps
+    basis = left[:, singular > tolerance]
+    leverage: NDArray[np.float64] = np.clip(
+        np.sum(basis**2, axis=1), 0.0, _LEVERAGE_MAX
+    )
+    return leverage
+
+
+def _residual_bootstrap(
+    echo_times: NDArray[np.floating],
+    signal_values: NDArray[np.floating],
+    params: NDArray[np.floating],
+    n_bootstrap: int,
+    scheme: BootstrapScheme,
+    rng: np.random.Generator,
+    df_init: DfInitMethod,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Run a residual (or wild) bootstrap of the signal-model fit.
+
+    Each resample keeps the measured echo times. Its signal is the fitted
+    signal of the reference fit plus resampled residuals of that fit. The
+    residuals are divided by sqrt(1 - h), where h is each echo's leverage,
+    to undo the shrinkage that fitting causes. For the residual scheme they
+    are then centred and drawn with replacement; for the wild scheme each
+    echo keeps its own residual, multiplied by a random sign. Each resample is
+    refitted from the reference parameters (:func:`_refit_from`).
+
+    Args:
+        echo_times: Echo times in seconds.
+        signal_values: Measured signal values.
+        params: Reference fit parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
+        n_bootstrap: Number of resamples.
+        scheme: ``"residual"`` or ``"wild"``; see :data:`BootstrapScheme`.
+        rng: Random number generator.
+        df_init: Fallback frequency starting-value strategy for
+            :func:`_refit_from`.
+
+    Returns:
+        Tuple of (fitted_params, r_squared): the fitted parameters of each
+        resample, shape ``(n_bootstrap, 6)``, and the R² of each resample,
+        shape ``(n_bootstrap,)``.
+    """
+    fitted = thermometry_signal_model(echo_times, *params)
+    residuals = signal_values - fitted
+    adjusted = residuals / np.sqrt(1.0 - _leverages(echo_times, params))
+    if scheme == "residual":
+        adjusted = adjusted - float(np.mean(adjusted))
+
+    n_points = echo_times.shape[0]
+    fitted_params = np.full((n_bootstrap, params.shape[0]), np.nan)
+    r_squared = np.full(n_bootstrap, np.nan)
+    for index in range(n_bootstrap):
+        if scheme == "residual":
+            noise = rng.choice(adjusted, size=n_points, replace=True)
+        else:
+            noise = adjusted * rng.choice(np.array([-1.0, 1.0]), size=n_points)
+        popt, _, r_squared_value = _refit_from(
+            echo_times, fitted + noise, params, df_init
+        )
+        fitted_params[index] = popt
+        r_squared[index] = r_squared_value
+    return fitted_params, r_squared
+
+
+@dataclass(frozen=True)
+class _BootstrapSummary:
+    """Spread of bootstrap temperatures that pass the R² threshold.
+
+    Attributes:
+        robust_sd: 1.4826 × the median absolute deviation (°C), or NaN.
+        sd: Sample standard deviation (°C), or NaN.
+        rejected_fraction: Fraction of resamples rejected because their fit
+            failed or their R² was below the threshold.
+        accepted: Boolean mask of the accepted resamples.
+    """
+
+    robust_sd: float
+    sd: float
+    rejected_fraction: float
+    accepted: NDArray[np.bool_]
+
+
+def _summarise_bootstrap(
+    temperatures: NDArray[np.floating],
+    r_squared: NDArray[np.floating],
+    r_squared_threshold: float,
+) -> _BootstrapSummary:
+    """Summarise the spread of the accepted bootstrap temperatures.
+
+    Args:
+        temperatures: Temperature of each resample (°C).
+        r_squared: R² of each resample.
+        r_squared_threshold: Minimum R² for a resample to be accepted.
+
+    Returns:
+        The robust and plain standard deviations of the accepted temperatures
+        and the fraction of resamples rejected.
+    """
+    accepted = (
+        np.isfinite(temperatures)
+        & np.isfinite(r_squared)
+        & (r_squared >= r_squared_threshold)
+    )
+    n_total = temperatures.shape[0]
+    rejected_fraction = (
+        float(1.0 - np.count_nonzero(accepted) / n_total) if n_total else float("nan")
+    )
+    kept = temperatures[accepted]
+    if kept.size == 0:
+        return _BootstrapSummary(
+            float("nan"), float("nan"), rejected_fraction, accepted
+        )
+    median = float(np.median(kept))
+    robust_sd = MAD_TO_SD * float(np.median(np.abs(kept - median)))
+    sd = float(np.std(kept, ddof=1)) if kept.size > 1 else float("nan")
+    return _BootstrapSummary(robust_sd, sd, rejected_fraction, accepted)
+
+
 @dataclass(frozen=True)
 class MultiEchoResult:
     """Result of multi-echo dual-resonance thermometry fitting.
 
     Attributes:
-        temperature: Estimated temperature in degrees Celsius.
-        temperature_uncertainty: Uncertainty in temperature (°C).
-            For single fits, from covariance matrix.
-            For bootstrap fits, from standard deviation of bootstrap samples.
-        df: Fitted frequency difference in Hz.
-        r_squared: Coefficient of determination (R²) of the fit.
-            For bootstrap, this is the mean R² across samples.
-        fitted_params: Fitted parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
-            For bootstrap, these are the mean parameters.
+        temperature: Estimated temperature in degrees Celsius, from the single
+            best fit (for both methods).
+        temperature_uncertainty: Standard uncertainty of the temperature (°C).
+            For single fits, from the covariance matrix. For bootstrap fits, a
+            robust standard deviation of the bootstrap temperatures:
+            1.4826 × their median absolute deviation (:data:`MAD_TO_SD`),
+            over the resamples that pass the R² threshold.
+        df: Fitted frequency difference in Hz, from the single best fit.
+        r_squared: Coefficient of determination (R²) of the single best fit.
+        fitted_params: Fitted parameters [A1, A2, R2*1, R2*2, df, dphi_deg]
+            of the single best fit.
         n_bootstrap: Number of bootstrap samples (None for single fit).
+        temperature_uncertainty_sd: Bootstrap only: the plain sample standard
+            deviation of the accepted bootstrap temperatures (°C). It is not
+            robust to a tail of aliased resamples; compare it with
+            ``temperature_uncertainty`` to see whether there is one.
+        bootstrap_rejected_fraction: Bootstrap only: fraction of resamples
+            rejected because their fit failed or their R² was below the
+            threshold.
+        bootstrap_temperatures: Bootstrap only: temperatures of the accepted
+            resamples (°C).
     """
 
     temperature: float
@@ -457,16 +821,22 @@ class MultiEchoResult:
     r_squared: float
     fitted_params: NDArray[np.floating]
     n_bootstrap: int | None = None
+    temperature_uncertainty_sd: float | None = None
+    bootstrap_rejected_fraction: float | None = None
+    bootstrap_temperatures: NDArray[np.floating] | None = None
 
 
 def fit_multiecho_thermometry(
     signal: NDArray[np.floating],
     echo_times: NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
     method: Literal["single", "bootstrap"] = "single",
     n_bootstrap: int = 100,
     r_squared_threshold: float = R_SQUARED_THRESHOLD,
     df_init: DfInitMethod = "multistart",
+    *,
+    imaging_frequency_mhz: float | None = None,
+    bootstrap_scheme: BootstrapScheme = "residual",
 ) -> MultiEchoResult:
     """Fit multi-echo signal to dual-resonance model for thermometry.
 
@@ -474,25 +844,70 @@ def fit_multiecho_thermometry(
     magnitude data and converts the fitted frequency difference to
     temperature using the ethylene glycol calibration.
 
+    The reported temperature is always that of the single best fit. With
+    ``method="bootstrap"`` the uncertainty comes from a residual bootstrap:
+
+    1. Fit once, and take the residuals of that fit.
+    2. Divide each residual by sqrt(1 - h), where h is the echo's leverage in
+       the fit, and (for ``bootstrap_scheme="residual"``) centre them.
+    3. Form each resample as the fitted signal plus resampled residuals, at
+       the measured echo times. ``"residual"`` draws the residuals with
+       replacement; ``"wild"`` multiplies each echo's residual by a random
+       sign.
+    4. Refit each resample, starting from the single fit's parameters, so
+       that resamples stay in the same beat-frequency basin.
+    5. Report 1.4826 × the median absolute deviation of the resample
+       temperatures that pass ``r_squared_threshold``.
+
+    The echoes are not resampled. The echo times are fixed by the
+    acquisition, and the ethylene glycol beat is often close to the Nyquist
+    frequency of the echo train (about 216 Hz at a Siemens 3 T, against
+    231 Hz for 2.16 ms echo spacing). A resample that loses the echoes that
+    pin the beat can then fit an aliased frequency with an R² near 1, which
+    the R² threshold does not reject.
+
+    The bootstrap describes the noise around the single fit. It cannot detect
+    that the single fit itself is on an aliased branch of the beat.
+
+    TODO(citation): add the literature source for the residual bootstrap,
+    the leverage adjustment and the wild bootstrap (see the module
+    references).
+
     Args:
         signal: Multi-echo magnitude signal array. Shape should be (n_echoes,).
         echo_times: Array of echo times in seconds.
-        magnetic_field_tesla: Magnetic field strength in Tesla.
+        magnetic_field_tesla: Magnetic field strength in tesla. Give this or
+            ``imaging_frequency_mhz``, not both. Use the actual field, not the
+            nominal one: a Siemens "3 T" scanner runs at about 2.89 T, and
+            passing 3.0 T reads ethylene glycol warm (by about 6 °C on one
+            UK Biobank data set; see the module notes).
         method: Fitting method. Options:
             - "single": Single least-squares fit (default).
-            - "bootstrap": Bootstrap resampling for uncertainty estimation.
+            - "bootstrap": Single fit, with a residual bootstrap for the
+              uncertainty.
         n_bootstrap: Number of bootstrap samples (default 100).
-            Only used when method="bootstrap".
+            Only used when method="bootstrap". Must be at least 2.
         r_squared_threshold: Minimum R² for accepting a fit (default 0.9).
-            For bootstrap, samples below threshold are excluded.
-        df_init: Frequency starting-value strategy — ``"multistart"`` (default),
-            ``"fixed"`` or ``"lombscargle"``. See :data:`DfInitMethod`.
+            For bootstrap, resamples below threshold are excluded from the
+            uncertainty, and their fraction is reported.
+        df_init: Frequency starting-value strategy for the single fit —
+            ``"multistart"`` (default), ``"fixed"`` or ``"lombscargle"``. See
+            :data:`DfInitMethod`.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``). Recommended: it is γB0 directly, so no
+            gyromagnetic ratio or field strength is needed.
+        bootstrap_scheme: ``"residual"`` (default) or ``"wild"``. See
+            :data:`BootstrapScheme`.
 
     Returns:
         MultiEchoResult containing temperature, uncertainty, and fit parameters.
 
     Raises:
-        ValueError: If signal and echo_times have different lengths.
+        ValueError: If signal and echo_times have different lengths, if both
+            or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, if ``method`` or
+            ``bootstrap_scheme`` is not recognised, or if ``n_bootstrap`` is
+            less than 2 for the bootstrap method.
 
     Example:
         ```python
@@ -503,17 +918,20 @@ def fit_multiecho_thermometry(
             fit_multiecho_thermometry,
         )
 
-        # Generate synthetic data at 25°C
-        magnetic_field = 3.0
+        # Generate synthetic data at 25°C on a scanner at 123.2 MHz
+        centre_frequency_mhz = 123.2
         echo_times = np.linspace(0.001, 0.024, 24)
-        df_true = calculate_df_from_temperature(25.0, magnetic_field)
+        df_true = calculate_df_from_temperature(
+            25.0, imaging_frequency_mhz=centre_frequency_mhz
+        )
         signal = thermometry_signal_model(
             echo_times, 1.0, 0.5, 50.0, 100.0, df_true, 45.0
         )
+        signal = signal + np.random.default_rng(0).normal(0, 0.01, signal.shape)
 
         # Fit the model
         result = fit_multiecho_thermometry(
-            signal, echo_times, magnetic_field, method="single"
+            signal, echo_times, imaging_frequency_mhz=centre_frequency_mhz
         )
         temp = result.temperature
         uncert = result.temperature_uncertainty
@@ -522,8 +940,11 @@ def fit_multiecho_thermometry(
 
         # With bootstrap uncertainty
         result_bs = fit_multiecho_thermometry(
-            signal, echo_times, magnetic_field,
-            method="bootstrap", n_bootstrap=50
+            signal,
+            echo_times,
+            imaging_frequency_mhz=centre_frequency_mhz,
+            method="bootstrap",
+            n_bootstrap=50,
         )
         print(f"Bootstrap uncertainty: {result_bs.temperature_uncertainty:.2f} °C")
         ```
@@ -533,8 +954,8 @@ def fit_multiecho_thermometry(
         For other substances, the fitted frequency difference (df) can still
         be used, but the temperature conversion will not be valid.
     """
-    signal = np.asarray(signal)
-    echo_times = np.asarray(echo_times)
+    signal = np.asarray(signal, dtype=np.float64)
+    echo_times = np.asarray(echo_times, dtype=np.float64)
 
     if len(signal) != len(echo_times):
         msg = (
@@ -542,88 +963,77 @@ def fit_multiecho_thermometry(
             f"echo_times length ({len(echo_times)})"
         )
         raise ValueError(msg)
+    if method not in ("single", "bootstrap"):
+        msg = f"Unknown method: {method!r}. Use 'single' or 'bootstrap'."
+        raise ValueError(msg)
+    if bootstrap_scheme not in ("residual", "wild"):
+        msg = (
+            f"Unknown bootstrap_scheme: {bootstrap_scheme!r}. Use 'residual' or 'wild'."
+        )
+        raise ValueError(msg)
+    if method == "bootstrap" and n_bootstrap < 2:
+        msg = f"n_bootstrap must be at least 2, got {n_bootstrap}."
+        raise ValueError(msg)
+    centre_frequency_mhz = (
+        _centre_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz) / 1e6
+    )
+
+    popt, pcov, r_squared_val = _fit_thermometry(echo_times, signal, df_init)
+    df = float(popt[4])
+    temperature = float(
+        calculate_temperature_from_df(df, imaging_frequency_mhz=centre_frequency_mhz)
+    )
 
     if method == "single":
-        popt, pcov, r_squared_val = _fit_thermometry(echo_times, signal, df_init)
-        df = popt[4]
-        temperature = float(calculate_temperature_from_df(df, magnetic_field_tesla))
-
         # Calculate uncertainty from covariance matrix
-        param_uncertainties = np.sqrt(np.diag(pcov))
-        df_uncert = param_uncertainties[4]
-        df_uncertainty = df_uncert if not np.isnan(df_uncert) else np.nan
+        df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
         temp_uncertainty = calculate_temperature_uncertainty(
-            df_uncertainty, magnetic_field_tesla
+            df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
         )
-
         return MultiEchoResult(
             temperature=temperature,
             temperature_uncertainty=temp_uncertainty,
-            df=float(df),
+            df=df,
             r_squared=r_squared_val,
             fitted_params=popt,
             n_bootstrap=None,
         )
 
-    elif method == "bootstrap":
-        rng = np.random.default_rng(seed=RANDOM_SEED)
-        n_points = len(signal)
-
-        temperatures_list: list[float] = []
-        r_squared_list: list[float] = []
-        fitted_params_list: list[NDArray[np.floating]] = []
-
-        for _ in range(n_bootstrap):
-            # Resample with replacement
-            indices = rng.choice(n_points, size=n_points, replace=True)
-            resampled_echo_times = echo_times[indices]
-            resampled_signal = signal[indices]
-
-            # Sort by echo time for fitting
-            sort_idx = np.argsort(resampled_echo_times)
-            resampled_echo_times = resampled_echo_times[sort_idx]
-            resampled_signal = resampled_signal[sort_idx]
-
-            # Fit
-            popt, _, r_squared_val = _fit_thermometry(
-                resampled_echo_times, resampled_signal, df_init
-            )
-
-            df = popt[4]
-            temp = float(calculate_temperature_from_df(df, magnetic_field_tesla))
-
-            temperatures_list.append(temp)
-            r_squared_list.append(r_squared_val)
-            fitted_params_list.append(popt)
-
-        temperatures = np.array(temperatures_list)
-        r_squared_values = np.array(r_squared_list)
-        fitted_params_arr = np.array(fitted_params_list)
-
-        # Filter by R² threshold
-        good_fits = r_squared_values >= r_squared_threshold
-
-        if np.any(good_fits):
-            mean_temperature = float(np.mean(temperatures[good_fits]))
-            temp_uncertainty = float(np.std(temperatures[good_fits]))
-            mean_r_squared = float(np.mean(r_squared_values[good_fits]))
-            mean_params = np.mean(fitted_params_arr[good_fits], axis=0)
-            mean_df = float(mean_params[4])
-        else:
-            mean_temperature = np.nan
-            temp_uncertainty = np.nan
-            mean_r_squared = np.nan
-            mean_params = np.array([np.nan] * 6)
-            mean_df = np.nan
-
-        return MultiEchoResult(
-            temperature=mean_temperature,
-            temperature_uncertainty=temp_uncertainty,
-            df=mean_df,
-            r_squared=mean_r_squared,
-            fitted_params=mean_params,
-            n_bootstrap=n_bootstrap,
+    rng = np.random.default_rng(seed=RANDOM_SEED)
+    if np.all(np.isfinite(popt)):
+        bootstrap_params, bootstrap_r_squared = _residual_bootstrap(
+            echo_times,
+            signal,
+            popt,
+            n_bootstrap,
+            bootstrap_scheme,
+            rng,
+            df_init,
         )
+    else:  # the single fit failed, so there is nothing to resample around
+        bootstrap_params = np.full((n_bootstrap, popt.shape[0]), np.nan)
+        bootstrap_r_squared = np.full(n_bootstrap, np.nan)
+    bootstrap_temperatures = np.asarray(
+        calculate_temperature_from_df(
+            bootstrap_params[:, 4], imaging_frequency_mhz=centre_frequency_mhz
+        ),
+        dtype=np.float64,
+    )
+    summary = _summarise_bootstrap(
+        bootstrap_temperatures, bootstrap_r_squared, r_squared_threshold
+    )
+
+    return MultiEchoResult(
+        temperature=temperature,
+        temperature_uncertainty=summary.robust_sd,
+        df=df,
+        r_squared=r_squared_val,
+        fitted_params=popt,
+        n_bootstrap=n_bootstrap,
+        temperature_uncertainty_sd=summary.sd,
+        bootstrap_rejected_fraction=summary.rejected_fraction,
+        bootstrap_temperatures=bootstrap_temperatures[summary.accepted],
+    )
 
 
 RegionAnalysisMethod = Literal["regionwise", "voxelwise", "regionwise_bootstrap"]
@@ -641,17 +1051,20 @@ class RegionThermometryResult:
     - ``regionwise``: a single fit of the region-mean signal (arrays length 1).
     - ``voxelwise``: one fit per voxel (arrays length ``region_size``).
     - ``regionwise_bootstrap``: one fit per bootstrap sample (arrays length
-      ``n_bootstrap``).
+      ``n_bootstrap``). The single fit of the region-mean signal that gives
+      ``temperature`` is not in the arrays.
 
     Attributes:
         region_id: The integer label of the region in the segmentation.
         region_size: Number of voxels in the region.
         temperature: Representative region temperature in °C. For ``voxelwise``
             this is the inverse-variance weighted mean of voxel temperatures; for
-            the region methods it is the temperature of the (mean-signal) fit, or
-            the mean across bootstrap samples passing the R² threshold.
+            both region methods it is the temperature of the single fit of the
+            region-mean signal.
         temperature_uncertainty: Standard uncertainty (coverage factor
-            ``coverage_factor``) of ``temperature`` in °C.
+            ``coverage_factor``) of ``temperature`` in °C. For
+            ``regionwise_bootstrap`` it is 1.4826 × the median absolute
+            deviation of the bootstrap temperatures passing the R² threshold.
         coverage_factor: Coverage factor k for ``temperature_uncertainty`` (k=1).
         temperature_values: Temperature estimate from each individual fit (°C).
         temperature_uncertainty_values: Per-fit standard uncertainty in °C,
@@ -661,6 +1074,12 @@ class RegionThermometryResult:
         mean_fitted_params: Mean of ``fitted_params`` over fits passing the R²
             threshold, shape ``(6,)`` (NaN if no fit passes).
         signal_values: Signal values fed to each fit, shape ``(n_fits, n_echoes)``.
+        temperature_uncertainty_sd: ``regionwise_bootstrap`` only: the plain
+            sample standard deviation of the bootstrap temperatures passing the
+            R² threshold (°C); ``None`` for the other methods.
+        bootstrap_rejected_fraction: ``regionwise_bootstrap`` only: fraction of
+            bootstrap fits that failed or fell below the R² threshold; ``None``
+            for the other methods.
     """
 
     region_id: int
@@ -674,6 +1093,8 @@ class RegionThermometryResult:
     fitted_params: NDArray[np.floating]
     mean_fitted_params: NDArray[np.floating]
     signal_values: NDArray[np.floating]
+    temperature_uncertainty_sd: float | None = None
+    bootstrap_rejected_fraction: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the region results."""
@@ -693,6 +1114,8 @@ class RegionThermometryResult:
             "fitted_params": self.fitted_params.tolist(),
             "signal_values": self.signal_values.tolist(),
             "r_squared": self.r_squared.tolist(),
+            "temperature_uncertainty_sd": self.temperature_uncertainty_sd,
+            "bootstrap_rejected_fraction": self.bootstrap_rejected_fraction,
         }
 
 
@@ -700,11 +1123,13 @@ def fit_multiecho_thermometry_image(
     signal: NDArray[np.floating],
     segmentation: NDArray[np.floating],
     echo_times: NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
     method: RegionAnalysisMethod = "regionwise",
     n_bootstrap: int = 100,
     r_squared_threshold: float = R_SQUARED_THRESHOLD,
     df_init: DfInitMethod = "multistart",
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> tuple[NDArray[np.floating], list[RegionThermometryResult]]:
     r"""Fit multi-echo thermometry over a segmented image volume.
 
@@ -722,7 +1147,9 @@ def fit_multiecho_thermometry_image(
         signal: Multi-echo magnitude data, shape ``(nx, ny, nz, n_echoes)``.
         segmentation: Integer label map, shape ``(nx, ny, nz)``.
         echo_times: Echo times in seconds, shape ``(n_echoes,)``.
-        magnetic_field_tesla: Magnetic field strength $B_0$ in Tesla.
+        magnetic_field_tesla: Magnetic field strength $B_0$ in tesla. Give this
+            or ``imaging_frequency_mhz``, not both. Use the actual field, not
+            the nominal one (see the module notes on field strength).
         method: Analysis method:
 
             - ``"regionwise"``: fit the mean signal within each region once and
@@ -730,15 +1157,24 @@ def fit_multiecho_thermometry_image(
               Uncertainty comes from the fitted Δf covariance.
             - ``"voxelwise"``: fit each voxel independently; the region summary
               is an inverse-variance weighted mean of voxel temperatures.
-            - ``"regionwise_bootstrap"``: resample region voxels with
-              replacement, fit each sample's mean signal, and summarise with the
-              mean and standard deviation over samples with $R^2 \geq$
-              ``r_squared_threshold``.
-        n_bootstrap: Number of bootstrap samples (``regionwise_bootstrap`` only).
+            - ``"regionwise_bootstrap"``: fit the mean signal within each
+              region once, as ``"regionwise"``, and report that temperature.
+              For the uncertainty, resample the region's voxels with
+              replacement (every echo of a voxel is kept), fit each sample's
+              mean signal starting from the single fit's parameters, and
+              report 1.4826 × the median absolute deviation of the sample
+              temperatures with $R^2 \geq$ ``r_squared_threshold``. The
+              voxel bootstrap treats voxels as independent; spatially
+              correlated noise (for example from interpolation or
+              filtering) makes it underestimate the uncertainty.
+        n_bootstrap: Number of bootstrap samples (``regionwise_bootstrap``
+            only). Must be at least 2.
         r_squared_threshold: Minimum R² for a fit to contribute to
             ``mean_fitted_params`` and to bootstrap summaries.
         df_init: Frequency starting-value strategy — ``"multistart"`` (default),
             ``"fixed"`` or ``"lombscargle"``. See :data:`DfInitMethod`.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``). Recommended over ``magnetic_field_tesla``.
 
     Returns:
         A tuple ``(temperature_map, results)`` where ``temperature_map`` is a 3D
@@ -748,7 +1184,9 @@ def fit_multiecho_thermometry_image(
 
     Raises:
         ValueError: If the array dimensions or echo-time length are inconsistent,
-            or if ``method`` is not recognised.
+            if ``method`` is not recognised, if both or neither of
+            ``magnetic_field_tesla`` and ``imaging_frequency_mhz`` are given, or
+            if ``n_bootstrap`` is less than 2 for ``regionwise_bootstrap``.
     """
     signal = np.asarray(signal, dtype=np.float64)
     segmentation = np.asarray(segmentation)
@@ -778,6 +1216,12 @@ def fit_multiecho_thermometry_image(
             "'regionwise_bootstrap'."
         )
         raise ValueError(msg)
+    if method == "regionwise_bootstrap" and n_bootstrap < 2:
+        msg = f"n_bootstrap must be at least 2, got {n_bootstrap}."
+        raise ValueError(msg)
+    centre_frequency_mhz = (
+        _centre_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz) / 1e6
+    )
 
     n_echoes = signal.shape[-1]
     n_params = 6
@@ -804,6 +1248,8 @@ def fit_multiecho_thermometry_image(
 
         region_temperature: float = float("nan")
         region_uncertainty: float = float("nan")
+        region_uncertainty_sd: float | None = None
+        region_rejected_fraction: float | None = None
 
         if method == "regionwise":
             region_signal = np.array(
@@ -818,10 +1264,12 @@ def fit_multiecho_thermometry_image(
             df = float(popt[4])
             df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
             region_temperature = float(
-                calculate_temperature_from_df(df, magnetic_field_tesla)
+                calculate_temperature_from_df(
+                    df, imaging_frequency_mhz=centre_frequency_mhz
+                )
             )
             region_uncertainty = calculate_temperature_uncertainty(
-                df_uncertainty, magnetic_field_tesla
+                df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
             )
             temperature_map[region_mask] = region_temperature
 
@@ -841,10 +1289,12 @@ def fit_multiecho_thermometry_image(
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
                 voxel_temperature = float(
-                    calculate_temperature_from_df(df, magnetic_field_tesla)
+                    calculate_temperature_from_df(
+                        df, imaging_frequency_mhz=centre_frequency_mhz
+                    )
                 )
                 voxel_uncertainty = calculate_temperature_uncertainty(
-                    df_uncertainty, magnetic_field_tesla
+                    df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
                 )
                 temperature_map[i, j, k] = voxel_temperature
 
@@ -870,37 +1320,53 @@ def fit_multiecho_thermometry_image(
             )
 
         else:  # regionwise_bootstrap
-            rng = np.random.default_rng(seed=RANDOM_SEED)
             flat_signal = signal.reshape(-1, n_echoes)
             region_flat_indices = np.where(region_mask.flatten())[0]
+            # The reported temperature is the single fit of the region mean;
+            # the voxel bootstrap only supplies its uncertainty.
+            full_signal = np.mean(flat_signal[region_flat_indices], axis=0)
+            full_popt, _, _ = _fit_thermometry(echo_times, full_signal, df_init)
+            region_temperature = float(
+                calculate_temperature_from_df(
+                    full_popt[4], imaging_frequency_mhz=centre_frequency_mhz
+                )
+            )
+
+            rng = np.random.default_rng(seed=RANDOM_SEED)
             for _ in range(n_bootstrap):
                 sampled_indices = rng.choice(
                     region_flat_indices, size=region_size, replace=True
                 )
                 region_signal = np.mean(flat_signal[sampled_indices], axis=0)
-                popt, pcov, r_squared_value = _fit_thermometry(
-                    echo_times, region_signal, df_init
+                popt, pcov, r_squared_value = _refit_from(
+                    echo_times, region_signal, full_popt, df_init
                 )
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
                 temperature_values_list.append(
-                    float(calculate_temperature_from_df(df, magnetic_field_tesla))
+                    float(
+                        calculate_temperature_from_df(
+                            df, imaging_frequency_mhz=centre_frequency_mhz
+                        )
+                    )
                 )
                 uncertainty_values_list.append(
                     calculate_temperature_uncertainty(
-                        df_uncertainty, magnetic_field_tesla
+                        df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
                     )
                 )
                 fitted_params_list.append(popt)
                 signal_values_list.append(region_signal)
                 r_squared_list.append(r_squared_value)
 
-            temperature_values = np.array(temperature_values_list)
-            r_squared_arr = np.array(r_squared_list)
-            passing = r_squared_arr >= r_squared_threshold
-            if np.any(passing):
-                region_temperature = float(np.mean(temperature_values[passing]))
-                region_uncertainty = float(np.std(temperature_values[passing]))
+            summary = _summarise_bootstrap(
+                np.array(temperature_values_list),
+                np.array(r_squared_list),
+                r_squared_threshold,
+            )
+            region_uncertainty = summary.robust_sd
+            region_uncertainty_sd = summary.sd
+            region_rejected_fraction = summary.rejected_fraction
             temperature_map[region_mask] = region_temperature
 
         r_squared = np.array(r_squared_list)
@@ -924,6 +1390,8 @@ def fit_multiecho_thermometry_image(
                 fitted_params=fitted_params,
                 mean_fitted_params=mean_fitted_params,
                 signal_values=np.array(signal_values_list),
+                temperature_uncertainty_sd=region_uncertainty_sd,
+                bootstrap_rejected_fraction=region_rejected_fraction,
             )
         )
 
