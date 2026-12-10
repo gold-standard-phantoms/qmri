@@ -42,12 +42,25 @@ Field strength and centre frequency:
 
 Uncertainty:
     ``method="bootstrap"`` estimates the uncertainty with a residual bootstrap
-    over the fixed echo times (see :func:`fit_multiecho_thermometry`). It does
-    not resample echoes: the echo times are fixed by the acquisition, and the
-    signal beats near the Nyquist frequency of a typical echo train (about
-    215 Hz for a phantom at 15 °C on a scanner at 123.2 MHz, against 231 Hz
-    for a 2.16 ms echo spacing), so a resample that loses the echoes pinning
-    the beat can fit an aliased frequency with an R² close to 1.
+    over the fixed echo times (see :func:`fit_multiecho_thermometry`), and
+    refits every resample from the single fit's parameters.
+
+    Release v0.1.0 resampled echoes and refitted each resample from scratch.
+    With evenly spaced echoes the magnitude signal cannot tell a beat at Δf
+    from one at 1/ΔTE - Δf (the free phase absorbs the difference), on the
+    full train and on every subset of it. The beat sits near the Nyquist
+    frequency of a typical train (about 215 Hz for a phantom at 15 °C on a
+    scanner at 123.2 MHz, against 231 Hz for a 2.16 ms spacing), where both
+    branches are plausible, so a fresh fit sometimes lands on the other
+    branch. Such a resample has an R² near 1, passes the R² filter, and
+    enters the mean and SD: one resample in 200 on the alias raised the plain
+    SD from about 0.09 °C to 1.89 °C in the user guide's example. Duplicating
+    and dropping echoes can also open further aliases on the sub-grid that a
+    resample keeps, but that needs extreme draws.
+
+    Because each residual resample is refitted from the single fit, the
+    reported uncertainty is the noise within whichever branch the single fit
+    chose. It cannot reveal that the single fit is on the wrong branch.
 
 What ``temperature_uncertainty`` covers:
     Every ``temperature_uncertainty`` this module reports is the **fit
@@ -1116,12 +1129,15 @@ def fit_multiecho_thermometry(
     5. Report 1.4826 × the median absolute deviation of the resample
        temperatures that pass ``r_squared_threshold``.
 
-    The echoes are not resampled. The echo times are fixed by the
-    acquisition, and the ethylene glycol beat is often close to the Nyquist
-    frequency of the echo train (about 215 Hz for a 15 °C phantom at
-    123.2 MHz, against 231 Hz for 2.16 ms echo spacing). A resample that
-    loses the echoes that pin the beat can then fit an aliased frequency with
-    an R² near 1, which the R² threshold does not reject.
+    The echoes are not resampled, and each resample starts from the single
+    fit. With evenly spaced echoes a beat at Δf and one at 1/ΔTE - Δf give
+    the same magnitude samples, on the full train and on any subset of it,
+    and the ethylene glycol beat is often close to the Nyquist frequency of
+    the train (about 215 Hz for a 15 °C phantom at 123.2 MHz, against 231 Hz
+    for 2.16 ms echo spacing). Release v0.1.0 refitted each echo resample
+    from scratch, so a resample could land on the other branch with an R²
+    near 1, pass the R² threshold and inflate the spread (see the module
+    notes).
 
     Fox and Weisberg ([5], §3.4) warn that residual resampling does not carry
     model error into the resamples: "if the model is incorrectly specified —
@@ -1131,9 +1147,10 @@ def fit_multiecho_thermometry(
     random-x resampling even when it makes sense to think of the model matrix
     as fixed." This function does not follow that recommendation, because
     here the design points are fixed and sampling-critical: the echo times
-    are the sampling grid of an oscillation near its Nyquist frequency, and
-    resampling them (random-x, or case, resampling) changes the grid and
-    admits aliases that the full train rules out (the regression test
+    are set by the acquisition and are the sampling grid of an oscillation
+    near its Nyquist frequency. Resampling them (random-x, or case,
+    resampling) duplicates and drops echoes, which changes that grid and can
+    admit aliases that the full train rules out (the constructed case in
     ``test_regression_case_resampling_aliases_residual_does_not``).
 
     The price is the behaviour under model error. The residual bootstrap
@@ -1151,8 +1168,12 @@ def fit_multiecho_thermometry(
     here n is the number of echoes (often 32) and p = 6, so the bootstrap is
     an approximation, not an asymptotic guarantee.
 
-    The bootstrap describes the noise around the single fit. It cannot detect
-    that the single fit itself is on an aliased branch of the beat.
+    The bootstrap describes the noise around the single fit. Every resample
+    is refitted from the single fit's parameters (:func:`_refit_from`), so the
+    reported uncertainty is the noise within whichever branch of the beat the
+    single fit chose. It cannot detect that the single fit itself is on an
+    aliased branch: a fit on the alias gets a tight uncertainty around the
+    wrong temperature.
 
     The reported uncertainty is the fit (statistical) component only: see
     "What ``temperature_uncertainty`` covers" in the module notes for what it

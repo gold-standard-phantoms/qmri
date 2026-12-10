@@ -225,10 +225,23 @@ scheme is Wu's resampling (reference 9, §7), with its r/√(1 − w), later nam
 the wild bootstrap by Mammen (reference 10). It uses Rademacher (±1) weights,
 as used by Cameron et al. (reference 7), not Mammen's two-point weights.
 
-The echoes themselves are not resampled. The beat often sits close to the
-Nyquist frequency of the echo train (about 215 Hz for a 15 °C phantom at
-123.2 MHz, against 231 Hz for 32 echoes at 2.16 ms spacing), so a resample that
-drops the echoes pinning the beat can fit an aliased frequency with an R² near 1.
+The echoes themselves are not resampled, and every resample starts from the
+single fit. Release v0.1.0 resampled echoes and refitted each resample from
+scratch. With evenly spaced echoes, a beat at Δf and one at 1/ΔTE − Δf give the
+same magnitude samples on the full train and on any subset of it (see the
+warning below), and the beat often sits close to the Nyquist frequency of the
+train (about 215 Hz for a 15 °C phantom at 123.2 MHz, against 231 Hz for 32
+echoes at 2.16 ms spacing). A fresh fit therefore sometimes landed on the other
+branch, with an R² near 1, and that resample entered the mean and SD. Dropping
+and duplicating echoes can open further aliases (panel B of the figure), but
+only for extreme draws.
+
+!!! warning "The bootstrap cannot tell you the branch is right"
+    Because every resample is refitted from the single fit's parameters, the
+    bootstrap uncertainty is the noise within whichever branch of the beat the
+    single fit chose. If the single fit is on the alias, the bootstrap reports
+    a small uncertainty around the wrong temperature. A small "±" is not
+    evidence that the branch is right.
 
 !!! note "Why residuals and not cases, and what that costs"
     Fox and Weisberg (reference 5, §3.4) caution: "if the model is incorrectly
@@ -237,10 +250,11 @@ drops the echoes pinning the beat can fit an aliased frequency with an R² near 
     into the resampled data sets. For this reason, it may be preferable to
     perform random-x resampling even when it makes sense to think of the model
     matrix as fixed." qmri does not follow that recommendation. Here the
-    design points are fixed and sampling-critical: the echo times are the
-    sampling grid of an oscillation near its Nyquist frequency, and resampling
-    them changes the grid and admits aliases that the full train rules out
-    (figure below).
+    design points are fixed and sampling-critical: the echo times are set by
+    the acquisition and are the sampling grid of an oscillation near its
+    Nyquist frequency. Resampling them duplicates and drops echoes, which
+    changes that grid and can admit aliases that the full train rules out
+    (panel B of the figure below).
 
     The cost is the behaviour under model error. The residual bootstrap
     resamples the misfit as if it were noise, so the reported spread includes
@@ -260,7 +274,7 @@ drops the echoes pinning the beat can fit an aliased frequency with an R² near 
 
 <figure markdown="span">
   ![Bootstrap resample temperatures from echo resampling and from the residual bootstrap, and an echo resample that admits an alias](img/thermometry-bootstrap-before-after.png)
-  <figcaption>For one noisy 15 °C signal, one of 200 echo resamples landed on the alias at −11.7 °C with R² 0.998 and inflated the former SD to 1.89 °C (observed with SciPy 1.17; which resamples alias depends on the optimiser path, so the count varies with the SciPy version and machine), while the residual bootstrap's robust SD of 0.092 °C matches the 0.081 °C spread over 200 noise realisations (A); dropping the odd echoes leaves a 180 °C beat that fits the retained echoes as well as the truth but not the dropped ones (B).</figcaption>
+  <figcaption>Simulated signal: one train of 32 echoes from 1.0 ms at 2.16 ms spacing, a 15 °C phantom at 123.2 MHz, amplitudes 1.0 and 0.5, R2* 20 and 25 s⁻¹, Δφ 30°, Gaussian noise of SD 0.01 (SNR about 150 at the first echo), seed 101. (A) 200 resamples each. The bulk of the two clouds has about the same width, and both reach beyond the shaded ±1 SD band (0.081 °C over 200 noise realisations), as about a third of draws should. One v0.1.0 echo resample in 200 was refitted onto the full-grid alias 1/ΔTE − Δf (reads −11.7 °C, an offset of −26.7 °C, R² 0.998); that single resample carries v0.1.0's plain SD to 1.89 °C (26.7/√200 ≈ 1.89), while its robust SD is 0.086 °C. PR #8 gives a plain SD of 0.087 °C and a robust SD of 0.092 °C: its refits start from the single fit, so none changes branch. Which v0.1.0 resamples alias depends on the optimiser path, so the count varies with the SciPy version and machine (this run: SciPy 1.17). (B) A constructed, extreme case resample, every second echo from the 1st drawn twice and none of the others (probability about 3 × 10⁻¹⁸), fitted from an alias start: a 15.9 Hz (180 °C) beat fits the retained echoes as well as the truth (R² 0.999) but scores R² 0.36 on all 32 echoes. Real protocols (for example two interleaved 12-echo trains, or capillary fits with R² as low as 0.74) are noisier and shorter than this simulation, so alias rates are higher there.</figcaption>
 </figure>
 
 !!! warning "Uniform echo spacing cannot tell Δf from 1/ΔTE − Δf"

@@ -1,10 +1,12 @@
 """Regenerate the multi-echo thermometry figures in the user guide.
 
 Every figure is computed by qmri itself, with fixed seeds; nothing is drawn by
-hand. Where a figure shows the former behaviour, it runs the former code: the
-``multiecho`` module as it is on ``main`` at :data:`MAIN_SHA`, loaded from git
-with ``git show`` (so the repository's history must be available), not a
-re-implementation of it.
+hand. Where a figure shows the behaviour of release v0.1.0, it runs that code:
+the ``multiecho`` module as it is on ``main`` at :data:`MAIN_SHA` (the
+thermometry code is unchanged since the v0.1.0 tag), loaded from git with
+``git show`` (so the repository's history must be available), not a
+re-implementation of it. Figures label it "v0.1.0 / main" and the code of this
+branch by its draft pull request.
 
 The signal is the one the tests use (``tests/test_thermometry/test_multiecho.py``):
 32 echoes from 1.0 ms at 2.16 ms spacing, a 15 °C ethylene glycol phantom at a
@@ -46,7 +48,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "user-guide" / "img"
 
 MAIN_SHA = "d17cfc75368cdcfb87f879c5b241ca8b23eb1838"
-"""``main`` before the thermometry fixes: the source of the former behaviour."""
+"""``main`` before the thermometry fixes; its thermometry code is that of v0.1.0."""
 MAIN_MODULE_PATH = "packages/qmri/src/qmri/thermometry/multiecho.py"
 
 # The near-Nyquist case of the tests.
@@ -67,8 +69,8 @@ INK = "#191919"
 INK_SECONDARY = "#666666"
 GRID = "#e7e7e7"
 AXIS = "#c2c2c2"
-BLUE = "#257de0"  # current behaviour, or the true beat
-ORANGE = "#f47230"  # former behaviour, or the alias
+BLUE = "#257de0"  # this pull request, or the true beat
+ORANGE = "#f47230"  # v0.1.0 / main, or the alias
 BLUE_WASH = "#cce3fd"
 ORDINAL_BLUES = ("#84b9f3", "#338ced", "#2370cd", "#1757ac", "#0e3d7e")
 
@@ -244,6 +246,11 @@ def _empirical_sd(clean: NDArray[np.float64], params: NDArray[np.float64]) -> fl
     return float(np.std(fitted, ddof=1))
 
 
+def robust_sd(values: NDArray[np.float64]) -> float:
+    """Return 1.4826 × the median absolute deviation of ``values``."""
+    return multiecho.MAD_TO_SD * float(np.median(np.abs(values - np.median(values))))
+
+
 def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     """Figure 1: echo resampling against the residual bootstrap.
 
@@ -258,7 +265,9 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     former_t, former_r2 = _former_echo_resampling(main, signal)
     accepted = former_r2 >= main.R_SQUARED_THRESHOLD
     former_mean = float(np.mean(former_t[accepted]))
+    # v0.1.0 reported np.std (ddof=0) of the accepted resamples.
     former_sd = float(np.std(former_t[accepted]))
+    former_robust = robust_sd(former_t[accepted])
     current = multiecho.fit_multiecho_thermometry(
         signal,
         ECHO_TIMES,
@@ -283,18 +292,19 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     alias_temperature = temperature_of(float(on_alias[4]))
 
     print(
-        f"  former: n={former_t.size}, accepted={int(accepted.sum())}, "
+        f"  v0.1.0 / main: n={former_t.size}, accepted={int(accepted.sum())}, "
         f"mean {former_mean:.3f} °C, SD {former_sd:.3f} °C, "
+        f"robust SD {former_robust:.3f} °C, "
         f"min {former_t.min():.2f} °C, max {former_t.max():.2f} °C"
     )
     print(
-        f"  current: fit {current.temperature:.3f} °C, robust SD "
+        f"  PR #8: fit {current.temperature:.3f} °C, robust SD "
         f"{current.temperature_uncertainty:.3f} °C, plain SD "
         f"{current.temperature_uncertainty_sd:.3f} °C; empirical SD "
         f"{empirical_sd:.3f} °C"
     )
     print(
-        f"  even-echo resample: alias {on_alias[4]:.1f} Hz = "
+        f"  every-second-echo resample (1st, 3rd, ...): alias {on_alias[4]:.1f} Hz = "
         f"{alias_temperature:.1f} °C, R² {alias_r2:.4f} (truth {truth_r2:.4f}), "
         f"R² on all 32 echoes {full_r2:.3f}"
     )
@@ -332,8 +342,8 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     ax_a.set_yticks(
         [1.0, 0.0],
         [
-            "Echo resampling\n(former, main)",
-            "Residual bootstrap\n(current)",
+            "Echo resampling\n(v0.1.0 / main)",
+            "Residual bootstrap\n(PR #8, draft)",
         ],
     )
     ax_a.tick_params(axis="y", length=0, labelcolor=INK, labelsize=10)
@@ -346,8 +356,11 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     outlier_r2 = float(former_r2[accepted][outlier])
     if outlier_t - TRUE_TEMPERATURE < -5.0:
         ax_a.annotate(
-            _minus(f"{outlier_t:.1f} °C, R² {outlier_r2:.3f}:\n")
-            + "the alias at 1/ΔTE − Δf",
+            _minus(
+                f"reads {outlier_t:.1f} °C (offset "
+                f"{outlier_t - TRUE_TEMPERATURE:.1f} °C), R² {outlier_r2:.3f}:\n"
+            )
+            + "the full-grid alias 1/ΔTE − Δf",
             xy=(outlier_t - TRUE_TEMPERATURE, 1.0),
             xytext=(-30, 1.48),
             ha="left",
@@ -359,7 +372,7 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     ax_a.text(
         39,
         1.38,
-        f"SD {former_sd:.2f} °C, mean {former_mean:.2f} °C",
+        f"plain SD {former_sd:.2f} °C, robust SD {former_robust:.3f} °C",
         ha="right",
         va="center",
         color=INK,
@@ -368,8 +381,8 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     ax_a.text(
         39,
         0.38,
-        f"robust SD {current.temperature_uncertainty:.3f} °C, "
-        f"fit {current.temperature:.2f} °C",
+        f"plain SD {current.temperature_uncertainty_sd:.3f} °C, "
+        f"robust SD {current.temperature_uncertainty:.3f} °C",
         ha="right",
         va="center",
         color=INK,
@@ -425,7 +438,11 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
     ax_b.set_xlim(0, ECHO_TIMES[-1] * 1e3 + 1.0)
     ax_b.set_xlabel("Echo time (ms)")
     ax_b.set_ylabel("Magnitude signal (a.u.)")
-    _panel_label(ax_b, "B  A valid echo resample: every even echo twice, no odd echo")
+    _panel_label(
+        ax_b,
+        "B  A constructed, extreme case resample (every second echo from the\n"
+        "    1st, each twice; probability about 3e-18), fitted from an alias start",
+    )
 
     ax_b.text(
         0.99,
@@ -446,8 +463,8 @@ def figure_bootstrap(main: types.ModuleType, out_dir: Path) -> None:
         [
             ("line_orange", f"alias, {on_alias[4]:.1f} Hz"),
             ("line_blue", f"true beat, {params[4]:.1f} Hz"),
-            ("filled", "retained echoes (even)"),
-            ("hollow", "dropped echoes (odd)"),
+            ("filled", "retained echoes (1st, 3rd, 5th, …)"),
+            ("hollow", "dropped echoes (2nd, 4th, 6th, …)"),
         ]
     ):
         y = key_y - i * 0.065

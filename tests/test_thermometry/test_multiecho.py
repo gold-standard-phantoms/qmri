@@ -931,14 +931,20 @@ class TestResidualBootstrap:
         """Regression test: echo resampling aliases; the residual bootstrap does not.
 
         32 echoes at 2.16 ms spacing put the Nyquist frequency at 231 Hz, just
-        above the 215 Hz beat. A case resample can drop the echoes that pin the
-        beat. The extreme draw, every even echo twice and no odd echo, is a valid
-        resample: its echoes lie on a 4.32 ms grid, on which the beat has an exact
-        alias at 1/(2 ΔTE) - Δf = 16.1 Hz (180 °C). That alias fits the resample
-        as well as the truth and passes the R² filter, although the full echo
-        train rules it out, so a resample refitted from scratch may report it.
-        The construction is explicit, so the test does not depend on where an
-        optimiser happens to land from a particular start.
+        above the 215 Hz beat. The aliasing seen in practice with v0.1.0 was the
+        full-grid alias 1/ΔTE - Δf, which fits every subset of an evenly spaced
+        train equally well: each echo resample was refitted from scratch and
+        occasionally landed on that branch. Which resamples do so depends on
+        the optimiser path, so it cannot be tested reliably.
+
+        This test instead pins a further hazard of case resampling, with a
+        constructed, extreme draw (probability about 3e-18): every second echo
+        from the 1st, each twice, and none of the others. Its echoes lie on a
+        4.32 ms grid, on which the beat has an exact alias at
+        1/(2 ΔTE) - Δf = 16.1 Hz (180 °C). Fitted from an alias start, that
+        alias fits the resample as well as the truth and passes the R² filter,
+        although the full echo train rules it out. The construction is explicit,
+        so the test does not depend on where an optimiser happens to land.
 
         The residual bootstrap keeps the measured echo times. It must match the
         empirical spread of the estimator over independent noise realisations
@@ -967,11 +973,11 @@ class TestResidualBootstrap:
 
         signal = clean + np.random.default_rng(101).normal(0, NOISE_SD, clean.shape)
 
-        # The old scheme: a case resample of the even echoes, each drawn twice.
+        # A case resample of every second echo from the 1st, each drawn twice.
         indices = np.repeat(np.arange(0, NEAR_NYQUIST_ECHO_TIMES.size, 2), 2)
         times, values = NEAR_NYQUIST_ECHO_TIMES[indices], signal[indices]
         alias = _mirror_alias(params, float(times[0]), 0.5 / ECHO_SPACING_S)
-        # On the even echoes the alias reproduces the true signal exactly.
+        # On the retained echoes the alias reproduces the true signal exactly.
         assert_allclose(
             multiecho.thermometry_signal_model(times, *alias),
             multiecho.thermometry_signal_model(times, *params),
@@ -992,7 +998,7 @@ class TestResidualBootstrap:
         assert abs(alias_temperature - NEAR_NYQUIST_TEMPERATURE) > 100.0
         assert_allclose(alias_r2, truth_r2, atol=1e-8)
         assert alias_r2 >= multiecho.R_SQUARED_THRESHOLD
-        # The odd echoes pin the beat: on the full train the alias fails the filter.
+        # The dropped echoes rule it out: on the full train it fails the filter.
         full_r2 = float(
             calculate_r_squared(
                 signal,
