@@ -824,3 +824,234 @@ class TestFitMultiEchoThermometryImage:
                 b0,
                 method="nonsense",  # type: ignore[arg-type]
             )
+
+
+class TestInputValidation:
+    """Input the dual-resonance fit cannot use is rejected, not fitted."""
+
+    B0 = 3.0
+    ECHO_TIMES = np.linspace(0.001, 0.024, 24)
+
+    def _signal(self) -> np.ndarray:
+        return _make_region_signal(25.0, self.ECHO_TIMES, self.B0)
+
+    def test_minimum_is_parameter_count_plus_one(self) -> None:
+        """The echo floor leaves one residual degree of freedom."""
+        assert multiecho._N_MODEL_PARAMS == 6
+        assert multiecho._MIN_ECHOES == 7
+
+    @pytest.mark.parametrize("n_echoes", [0, 1, 2, 6])
+    def test_too_few_echoes_raises(self, n_echoes: int) -> None:
+        """Fewer than seven echoes raises ValueError."""
+        signal = self._signal()[:n_echoes]
+        with pytest.raises(ValueError, match="At least 7 echoes are needed"):
+            multiecho.fit_multiecho_thermometry(
+                signal, self.ECHO_TIMES[:n_echoes], self.B0
+            )
+
+    def test_too_few_echoes_raises_for_bootstrap(self) -> None:
+        """The echo floor also applies to the bootstrap method."""
+        with pytest.raises(ValueError, match="At least 7 echoes are needed"):
+            multiecho.fit_multiecho_thermometry(
+                self._signal()[:1], self.ECHO_TIMES[:1], self.B0, method="bootstrap"
+            )
+
+    def test_seven_echoes_accepted(self) -> None:
+        """Seven echoes, the floor, are fitted."""
+        result = multiecho.fit_multiecho_thermometry(
+            self._signal()[:7], self.ECHO_TIMES[:7], self.B0
+        )
+        assert_allclose(result.temperature, 25.0, atol=1e-6)
+
+    @pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf])
+    def test_non_finite_signal_raises(self, bad_value: float) -> None:
+        """A NaN or infinite signal value raises ValueError."""
+        signal = self._signal()
+        signal[5] = bad_value
+        with pytest.raises(ValueError, match="signal contains 1 non-finite"):
+            multiecho.fit_multiecho_thermometry(signal, self.ECHO_TIMES, self.B0)
+
+    @pytest.mark.parametrize("bad_value", [np.nan, np.inf])
+    def test_non_finite_echo_time_raises(self, bad_value: float) -> None:
+        """A NaN or infinite echo time raises ValueError."""
+        echo_times = self.ECHO_TIMES.copy()
+        echo_times[5] = bad_value
+        with pytest.raises(ValueError, match="echo_times contains 1 non-finite"):
+            multiecho.fit_multiecho_thermometry(self._signal(), echo_times, self.B0)
+
+    def test_repeated_echo_time_raises(self) -> None:
+        """A repeated echo time raises ValueError."""
+        echo_times = self.ECHO_TIMES.copy()
+        echo_times[4] = echo_times[3]
+        with pytest.raises(ValueError, match="echo_times must not repeat"):
+            multiecho.fit_multiecho_thermometry(self._signal(), echo_times, self.B0)
+
+    def test_length_mismatch_raises(self) -> None:
+        """Signal and echo times of different lengths raise ValueError."""
+        with pytest.raises(ValueError, match="must match echo_times length"):
+            multiecho.fit_multiecho_thermometry(
+                self._signal(), self.ECHO_TIMES[:10], self.B0
+            )
+
+    def test_unordered_echo_times_accepted(self) -> None:
+        """Echo times need not be sorted: the fit does not depend on order."""
+        order = np.random.default_rng(0).permutation(self.ECHO_TIMES.size)
+        result = multiecho.fit_multiecho_thermometry(
+            self._signal()[order], self.ECHO_TIMES[order], self.B0
+        )
+        assert_allclose(result.temperature, 25.0, atol=1e-6)
+
+    def test_image_too_few_echoes_raises(self) -> None:
+        """The image fit applies the same echo floor."""
+        echo_times = self.ECHO_TIMES[:6]
+        signal, segmentation = _make_segmented_volume({1: 25.0}, echo_times, self.B0)
+        with pytest.raises(ValueError, match="At least 7 echoes are needed"):
+            multiecho.fit_multiecho_thermometry_image(
+                signal, segmentation, echo_times, self.B0
+            )
+
+    def test_image_non_finite_echo_time_raises(self) -> None:
+        """A NaN echo time fails the whole image fit: no voxel can be fitted."""
+        signal, segmentation = _make_segmented_volume(
+            {1: 25.0}, self.ECHO_TIMES, self.B0
+        )
+        echo_times = self.ECHO_TIMES.copy()
+        echo_times[0] = np.nan
+        with pytest.raises(ValueError, match="echo_times contains 1 non-finite"):
+            multiecho.fit_multiecho_thermometry_image(
+                signal, segmentation, echo_times, self.B0
+            )
+
+    def test_image_repeated_echo_time_raises(self) -> None:
+        """A repeated echo time fails the image fit."""
+        signal, segmentation = _make_segmented_volume(
+            {1: 25.0}, self.ECHO_TIMES, self.B0
+        )
+        echo_times = self.ECHO_TIMES.copy()
+        echo_times[1] = echo_times[0]
+        with pytest.raises(ValueError, match="echo_times must not repeat"):
+            multiecho.fit_multiecho_thermometry_image(
+                signal, segmentation, echo_times, self.B0
+            )
+
+
+class TestValidInputUnchanged:
+    """Results for valid input match main before the input checks were added.
+
+    The expected values were produced by ``fit_multiecho_thermometry`` on main
+    at d17cfc7 with the same signals.
+    """
+
+    B0 = 3.0
+    ECHO_TIMES = np.linspace(0.001, 0.024, 24)
+
+    def test_noiseless_single_fit_matches_main(self) -> None:
+        """A noiseless single fit returns main's parameters."""
+        signal = _make_region_signal(25.0, self.ECHO_TIMES, self.B0)
+        result = multiecho.fit_multiecho_thermometry(signal, self.ECHO_TIMES, self.B0)
+        assert_allclose(result.temperature, 24.99999999999997, rtol=1e-9)
+        assert_allclose(result.df, 210.82113459358828, rtol=1e-9)
+        assert_allclose(result.r_squared, 1.0, rtol=1e-12)
+        # The two components are interchangeable in the model, and which one the
+        # fit labels first varies by platform, so compare (amplitude, R2*) pairs.
+        params = result.fitted_params
+        components = sorted([(params[0], params[2]), (params[1], params[3])])
+        assert_allclose(components, [(0.5, 40.0), (1.0, 30.0)], rtol=1e-9)
+
+    def test_noisy_single_and_bootstrap_fits_match_main(self) -> None:
+        """A seeded noisy signal gives main's single and bootstrap results."""
+        signal = _make_region_signal(25.0, self.ECHO_TIMES, self.B0)
+        signal = signal + np.random.default_rng(1234).normal(0, 0.01, signal.size)
+
+        single = multiecho.fit_multiecho_thermometry(signal, self.ECHO_TIMES, self.B0)
+        assert_allclose(single.temperature, 24.706502824516463, rtol=1e-6)
+        assert_allclose(single.df, 211.1886748818891, rtol=1e-6)
+        assert_allclose(single.temperature_uncertainty, 0.22716402735165678, rtol=1e-4)
+        assert_allclose(single.r_squared, 0.9981316723701592, rtol=1e-9)
+
+        bootstrap = multiecho.fit_multiecho_thermometry(
+            signal, self.ECHO_TIMES, self.B0, method="bootstrap", n_bootstrap=10
+        )
+        assert_allclose(bootstrap.temperature, 24.66775604499346, rtol=1e-6)
+        assert_allclose(
+            bootstrap.temperature_uncertainty, 0.18299611551999118, rtol=1e-4
+        )
+        assert_allclose(bootstrap.r_squared, 0.9983065994072557, rtol=1e-9)
+
+
+class TestImageNonFiniteVoxels:
+    """A voxel with a non-finite signal is NaN in the map, not a failed image."""
+
+    B0 = 3.0
+    ECHO_TIMES = np.linspace(0.001, 0.024, 24)
+
+    def _volume(self) -> tuple[np.ndarray, np.ndarray]:
+        signal, segmentation = _make_segmented_volume(
+            {1: 20.0, 2: 40.0}, self.ECHO_TIMES, self.B0
+        )
+        # Make one region-1 voxel differ, so leaving it out changes the fit.
+        first = tuple(np.argwhere(segmentation == 1)[0])
+        signal[first] = _make_region_signal(35.0, self.ECHO_TIMES, self.B0)
+        return signal, segmentation
+
+    @pytest.mark.parametrize(
+        "method", ["regionwise", "voxelwise", "regionwise_bootstrap"]
+    )
+    def test_nan_voxel_is_nan_in_map_and_counted(
+        self, method: multiecho.RegionAnalysisMethod
+    ) -> None:
+        """The NaN voxel is NaN, counted, and left out; the rest is fitted."""
+        signal, segmentation = self._volume()
+        bad = tuple(np.argwhere(segmentation == 1)[0])
+        signal_with_nan = signal.copy()
+        signal_with_nan[(*bad, 3)] = np.nan
+
+        temperature_map, results = multiecho.fit_multiecho_thermometry_image(
+            signal_with_nan,
+            segmentation,
+            self.ECHO_TIMES,
+            self.B0,
+            method=method,
+            n_bootstrap=10,
+        )
+
+        assert np.isnan(temperature_map[bad])
+        assert np.isfinite(temperature_map[segmentation != 0]).sum() == (
+            np.count_nonzero(segmentation) - 1
+        )
+        by_id = {r.region_id: r for r in results}
+        assert by_id[1].n_non_finite_voxels == 1
+        assert by_id[2].n_non_finite_voxels == 0
+        assert by_id[1].to_dict()["n_non_finite_voxels"] == 1
+        assert np.all(np.isfinite(by_id[1].signal_values))
+        # The rest of region 1 is all at 20 °C, so with the 35 °C voxel gone
+        # the region fit recovers 20 °C; region 2 is untouched.
+        assert_allclose(by_id[1].temperature, 20.0, atol=0.5)
+        assert_allclose(by_id[2].temperature, 40.0, atol=0.5)
+        if method == "voxelwise":
+            assert by_id[1].temperature_values.shape == (by_id[1].region_size - 1,)
+
+    def test_all_nan_region_is_nan_and_others_still_fitted(self) -> None:
+        """A region with no finite voxel gives NaN; other regions are fitted."""
+        signal, segmentation = _make_segmented_volume(
+            {1: 20.0, 2: 40.0}, self.ECHO_TIMES, self.B0
+        )
+        signal[segmentation == 1, 0] = np.inf
+
+        for method in ("regionwise", "voxelwise", "regionwise_bootstrap"):
+            temperature_map, results = multiecho.fit_multiecho_thermometry_image(
+                signal,
+                segmentation,
+                self.ECHO_TIMES,
+                self.B0,
+                method=method,  # type: ignore[arg-type]
+                n_bootstrap=5,
+            )
+            by_id = {r.region_id: r for r in results}
+            assert np.all(np.isnan(temperature_map[segmentation == 1]))
+            assert np.isnan(by_id[1].temperature)
+            assert by_id[1].n_non_finite_voxels == by_id[1].region_size
+            assert by_id[1].temperature_values.size == 0
+            assert np.all(np.isnan(by_id[1].mean_fitted_params))
+            assert_allclose(by_id[2].temperature, 40.0, atol=0.5)
+            assert by_id[2].n_non_finite_voxels == 0
