@@ -76,6 +76,20 @@ _DF_UPPER_BOUND: float = 1000.0
 _DEFAULT_DF_GUESS: float = 100.0
 """Fallback starting value for the frequency difference (Hz)."""
 
+_N_MODEL_PARAMS: int = 6
+"""Free parameters of the signal model: A1, A2, R2*1, R2*2, Δf and Δφ."""
+
+_MIN_ECHOES: int = _N_MODEL_PARAMS + 1
+"""Fewest distinct echo times a fit accepts.
+
+With six free parameters, six echoes determine the model exactly: the fit
+passes through every point whatever the noise, R² is 1 by construction, and
+the covariance (so the temperature uncertainty) cannot be estimated. One more
+echo leaves one residual degree of freedom, the least that makes R² and the
+uncertainty mean anything. It is a floor, not a recommendation: a usable
+acquisition needs enough echoes to span several beat periods.
+"""
+
 DfInitMethod = Literal["multistart", "fixed", "lombscargle"]
 """Strategy for choosing the frequency-difference starting value of the fit.
 
@@ -312,6 +326,41 @@ def lsq_fit_thermometry_signal_model(
     return popt, pcov, float(r_squared_val)
 
 
+def _validate_echo_times(echo_times: NDArray[np.floating]) -> None:
+    """Reject echo times that the signal model cannot be fitted to.
+
+    The echo times must be finite, must not repeat, and there must be at least
+    :data:`_MIN_ECHOES` of them. Their order does not matter: the least-squares
+    fit and the Lomb-Scargle start are both independent of the order of the
+    points.
+
+    Args:
+        echo_times: Echo times in seconds.
+
+    Raises:
+        ValueError: If there are too few echo times, or any is non-finite or
+            repeated.
+    """
+    n_echoes = echo_times.shape[0]
+    if n_echoes < _MIN_ECHOES:
+        msg = (
+            f"At least {_MIN_ECHOES} echoes are needed to fit the "
+            f"{_N_MODEL_PARAMS}-parameter dual-resonance model, got {n_echoes}"
+        )
+        raise ValueError(msg)
+    n_non_finite = int(np.count_nonzero(~np.isfinite(echo_times)))
+    if n_non_finite:
+        msg = f"echo_times contains {n_non_finite} non-finite value(s)"
+        raise ValueError(msg)
+    n_distinct = np.unique(echo_times).size
+    if n_distinct != n_echoes:
+        msg = (
+            f"echo_times must not repeat: {n_echoes} echo times but only "
+            f"{n_distinct} distinct values"
+        )
+        raise ValueError(msg)
+
+
 def _estimate_df_guess(
     echo_times: NDArray[np.floating],
     signal_values: NDArray[np.floating],
@@ -474,9 +523,14 @@ def fit_multiecho_thermometry(
     magnitude data and converts the fitted frequency difference to
     temperature using the ethylene glycol calibration.
 
+    The signal model has six free parameters, so at least seven echoes are
+    needed: six would fit any six points exactly, giving R² = 1 and no
+    estimate of the uncertainty. The echo times may be in any order but must
+    not repeat.
+
     Args:
         signal: Multi-echo magnitude signal array. Shape should be (n_echoes,).
-        echo_times: Array of echo times in seconds.
+        echo_times: Array of echo times in seconds, at least seven, distinct.
         magnetic_field_tesla: Magnetic field strength in Tesla.
         method: Fitting method. Options:
             - "single": Single least-squares fit (default).
@@ -492,7 +546,9 @@ def fit_multiecho_thermometry(
         MultiEchoResult containing temperature, uncertainty, and fit parameters.
 
     Raises:
-        ValueError: If signal and echo_times have different lengths.
+        ValueError: If signal and echo_times have different lengths, if there
+            are fewer than seven echoes, if any signal value or echo time is
+            non-finite (NaN or infinite), or if an echo time repeats.
 
     Example:
         ```python
@@ -541,6 +597,11 @@ def fit_multiecho_thermometry(
             f"Signal length ({len(signal)}) must match "
             f"echo_times length ({len(echo_times)})"
         )
+        raise ValueError(msg)
+    _validate_echo_times(echo_times)
+    n_non_finite = int(np.count_nonzero(~np.isfinite(signal)))
+    if n_non_finite:
+        msg = f"signal contains {n_non_finite} non-finite value(s)"
         raise ValueError(msg)
 
     if method == "single":
@@ -639,9 +700,15 @@ class RegionThermometryResult:
     the analysis method:
 
     - ``regionwise``: a single fit of the region-mean signal (arrays length 1).
-    - ``voxelwise``: one fit per voxel (arrays length ``region_size``).
+    - ``voxelwise``: one fit per voxel (arrays length ``region_size`` minus
+      ``n_non_finite_voxels``).
     - ``regionwise_bootstrap``: one fit per bootstrap sample (arrays length
       ``n_bootstrap``).
+
+    Voxels whose signal contains a NaN or infinite value are left out of the
+    fits and counted in ``n_non_finite_voxels``. If every voxel in a region is
+    non-finite, nothing is fitted: the arrays are empty and the temperature is
+    NaN.
 
     Attributes:
         region_id: The integer label of the region in the segmentation.
@@ -661,6 +728,9 @@ class RegionThermometryResult:
         mean_fitted_params: Mean of ``fitted_params`` over fits passing the R²
             threshold, shape ``(6,)`` (NaN if no fit passes).
         signal_values: Signal values fed to each fit, shape ``(n_fits, n_echoes)``.
+        n_non_finite_voxels: Number of voxels in the region left out of the
+            fits because their signal contains a NaN or infinite value. They
+            are NaN in the temperature map.
     """
 
     region_id: int
@@ -674,6 +744,7 @@ class RegionThermometryResult:
     fitted_params: NDArray[np.floating]
     mean_fitted_params: NDArray[np.floating]
     signal_values: NDArray[np.floating]
+    n_non_finite_voxels: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the region results."""
@@ -693,6 +764,7 @@ class RegionThermometryResult:
             "fitted_params": self.fitted_params.tolist(),
             "signal_values": self.signal_values.tolist(),
             "r_squared": self.r_squared.tolist(),
+            "n_non_finite_voxels": self.n_non_finite_voxels,
         }
 
 
@@ -716,7 +788,14 @@ def fit_multiecho_thermometry_image(
     The arrays must be co-located in world space: ``signal`` is the 4D
     magnitude volume ``(nx, ny, nz, n_echoes)`` and ``segmentation`` is the 3D
     label map ``(nx, ny, nz)``. ``echo_times`` must have length ``n_echoes`` and
-    be in seconds.
+    be in seconds; as for :func:`fit_multiecho_thermometry` there must be at
+    least seven echoes, all finite and none repeated.
+
+    A voxel whose signal contains a NaN or infinite value cannot be fitted. It
+    is set to NaN in ``temperature_map``, left out of its region's fits (the
+    region mean, the voxel fits and the bootstrap pool), and counted in the
+    region's ``n_non_finite_voxels``. This matches a voxel whose fit fails,
+    which also comes out NaN, and the rest of the image is still fitted.
 
     Args:
         signal: Multi-echo magnitude data, shape ``(nx, ny, nz, n_echoes)``.
@@ -748,7 +827,8 @@ def fit_multiecho_thermometry_image(
 
     Raises:
         ValueError: If the array dimensions or echo-time length are inconsistent,
-            or if ``method`` is not recognised.
+            if the echo times are too few, non-finite or repeated, or if
+            ``method`` is not recognised.
     """
     signal = np.asarray(signal, dtype=np.float64)
     segmentation = np.asarray(segmentation)
@@ -772,6 +852,7 @@ def fit_multiecho_thermometry_image(
             f"of echoes ({signal.shape[-1]})"
         )
         raise ValueError(msg)
+    _validate_echo_times(echo_times)
     if method not in ("regionwise", "voxelwise", "regionwise_bootstrap"):
         msg = (
             f"Unknown method: {method!r}. Use 'regionwise', 'voxelwise', or "
@@ -786,6 +867,8 @@ def fit_multiecho_thermometry_image(
         segmentation.shape, dtype=np.float64
     )
 
+    finite_voxels = np.all(np.isfinite(signal), axis=-1)
+
     regions = np.unique(segmentation)
     regions = regions[regions != 0]  # exclude background
     results: list[RegionThermometryResult] = []
@@ -795,6 +878,10 @@ def fit_multiecho_thermometry_image(
         region_size = int(np.sum(region_mask))
         if region_size == 0:
             continue
+        # Voxels with a non-finite signal are not fitted; see the docstring.
+        fit_mask = region_mask & finite_voxels
+        n_fit_voxels = int(np.sum(fit_mask))
+        n_non_finite_voxels = region_size - n_fit_voxels
 
         temperature_values_list: list[float] = []
         uncertainty_values_list: list[float] = []
@@ -806,33 +893,34 @@ def fit_multiecho_thermometry_image(
         region_uncertainty: float = float("nan")
 
         if method == "regionwise":
-            region_signal = np.array(
-                [
-                    float(np.mean(signal[..., echo][region_mask]))
-                    for echo in range(n_echoes)
-                ]
-            )
-            popt, pcov, r_squared_value = _fit_thermometry(
-                echo_times, region_signal, df_init
-            )
-            df = float(popt[4])
-            df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
-            region_temperature = float(
-                calculate_temperature_from_df(df, magnetic_field_tesla)
-            )
-            region_uncertainty = calculate_temperature_uncertainty(
-                df_uncertainty, magnetic_field_tesla
-            )
-            temperature_map[region_mask] = region_temperature
+            if n_fit_voxels > 0:
+                region_signal = np.array(
+                    [
+                        float(np.mean(signal[..., echo][fit_mask]))
+                        for echo in range(n_echoes)
+                    ]
+                )
+                popt, pcov, r_squared_value = _fit_thermometry(
+                    echo_times, region_signal, df_init
+                )
+                df = float(popt[4])
+                df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
+                region_temperature = float(
+                    calculate_temperature_from_df(df, magnetic_field_tesla)
+                )
+                region_uncertainty = calculate_temperature_uncertainty(
+                    df_uncertainty, magnetic_field_tesla
+                )
 
-            temperature_values_list.append(region_temperature)
-            uncertainty_values_list.append(region_uncertainty)
-            fitted_params_list.append(popt)
-            signal_values_list.append(region_signal)
-            r_squared_list.append(r_squared_value)
+                temperature_values_list.append(region_temperature)
+                uncertainty_values_list.append(region_uncertainty)
+                fitted_params_list.append(popt)
+                signal_values_list.append(region_signal)
+                r_squared_list.append(r_squared_value)
+            temperature_map[fit_mask] = region_temperature
 
         elif method == "voxelwise":
-            for index in np.argwhere(region_mask):
+            for index in np.argwhere(fit_mask):
                 i, j, k = (int(index[0]), int(index[1]), int(index[2]))
                 voxel_signal = signal[i, j, k, :]
                 popt, pcov, r_squared_value = _fit_thermometry(
@@ -861,21 +949,22 @@ def fit_multiecho_thermometry_image(
                 where=uncertainty_values != 0,
                 out=np.zeros_like(uncertainty_values),
             )
-            region_temperature = float(
-                np.average(np.array(temperature_values_list), weights=weights)
-            )
-            weight_sum = float(np.sum(weights))
-            region_uncertainty = (
-                float(np.sqrt(1.0 / weight_sum)) if weight_sum > 0 else float("nan")
-            )
+            if n_fit_voxels > 0:
+                region_temperature = float(
+                    np.average(np.array(temperature_values_list), weights=weights)
+                )
+                weight_sum = float(np.sum(weights))
+                region_uncertainty = (
+                    float(np.sqrt(1.0 / weight_sum)) if weight_sum > 0 else float("nan")
+                )
 
         else:  # regionwise_bootstrap
             rng = np.random.default_rng(seed=RANDOM_SEED)
             flat_signal = signal.reshape(-1, n_echoes)
-            region_flat_indices = np.where(region_mask.flatten())[0]
-            for _ in range(n_bootstrap):
+            region_flat_indices = np.where(fit_mask.flatten())[0]
+            for _ in range(n_bootstrap if n_fit_voxels > 0 else 0):
                 sampled_indices = rng.choice(
-                    region_flat_indices, size=region_size, replace=True
+                    region_flat_indices, size=n_fit_voxels, replace=True
                 )
                 region_signal = np.mean(flat_signal[sampled_indices], axis=0)
                 popt, pcov, r_squared_value = _fit_thermometry(
@@ -901,7 +990,7 @@ def fit_multiecho_thermometry_image(
             if np.any(passing):
                 region_temperature = float(np.mean(temperature_values[passing]))
                 region_uncertainty = float(np.std(temperature_values[passing]))
-            temperature_map[region_mask] = region_temperature
+            temperature_map[fit_mask] = region_temperature
 
         r_squared = np.array(r_squared_list)
         fitted_params = np.array(fitted_params_list)
@@ -910,6 +999,8 @@ def fit_multiecho_thermometry_image(
             mean_fitted_params = np.mean(fitted_params[passing_mask], axis=0)
         else:
             mean_fitted_params = np.full(n_params, np.nan)
+
+        temperature_map[region_mask & ~finite_voxels] = np.nan
 
         results.append(
             RegionThermometryResult(
@@ -924,6 +1015,7 @@ def fit_multiecho_thermometry_image(
                 fitted_params=fitted_params,
                 mean_fitted_params=mean_fitted_params,
                 signal_values=np.array(signal_values_list),
+                n_non_finite_voxels=n_non_finite_voxels,
             )
         )
 
