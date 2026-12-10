@@ -60,13 +60,40 @@ References:
            Analytical Chemistry 51(12): 2050-2051.
            https://doi.org/10.1021/ac50048a040
 
-    TODO(citation): confirm that [2] is the source of the ethylene glycol
-    calibration constants (193.35 °C and 1.02e8) used here. The reference is
-    believed correct but is being checked against the primary source.
+    .. [3] Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H.
+           (2012), Use of ethylene glycol to evaluate gradient performance in
+           gradient-intensive diffusion MR sequences. Magn. Reson. Med., 68:
+           319-324. https://doi.org/10.1002/mrm.23201
+           States the calibration as T(K) = 466.5 - 102.00 * (dv / v0 * 1e6),
+           with v0 the 1H resonance frequency in the magnet (193.35 °C and 1.02e8
+           here), and attributes it to [4], not to [2].
 
-    TODO(citation): add the literature source for the residual bootstrap and
-    the leverage-adjusted residuals used by ``method="bootstrap"``, and for the
-    wild bootstrap with Rademacher weights (``bootstrap_scheme="wild"``).
+    .. [4] Ammann, C., Meier, P. and Merbach, A.E. (1982), A simple multinuclear
+           NMR thermometer. J. Magn. Reson., 46: 319-321.
+           https://doi.org/10.1016/0022-2364(82)90147-0
+           Cited via [3]; not yet checked against the original, so which of [2]
+           and [4] is the primary source of these constants is still open.
+
+    .. [5] Fox, J. and Weisberg, S. (2018), Bootstrapping Regression Models in R.
+           Appendix to An R Companion to Applied Regression, 3rd ed. Residual
+           (fixed-x) against case (random-x) resampling, and its caveat that
+           residual resampling assumes the model is right and the errors have
+           constant variance.
+
+    .. [6] Shalizi, C.R. (2011), The Bootstrap. Lecture notes, 36-402 Advanced
+           Data Analysis, Carnegie Mellon University. Resampling residuals with
+           the design held fixed.
+
+    .. [7] Cameron, A.C., Gelbach, J.B. and Miller, D.L. (2008), Bootstrap-based
+           improvements for inference with clustered errors. Rev. Econ. Stat.,
+           90(3): 414-427. https://doi.org/10.1162/rest.90.3.414
+           Residual and wild bootstraps (Rademacher weights) that hold the
+           regressors fixed.
+
+    The argument that resampling echoes breaks the sampling of the beat is ours
+    (see "Uncertainty" above), shown by the regression test rather than taken
+    from these sources. 1.4826 * MAD is the consistency constant for a normal
+    standard deviation (R ``stats::mad``).
 """
 
 from dataclasses import dataclass
@@ -262,8 +289,8 @@ def calculate_df_from_temperature(
     is specific to ethylene glycol and should not be used for other substances
     without recalibration.
 
-    TODO(citation): confirm the source of the calibration constants (see the
-    module references).
+    The calibration constants follow [3]; see the module references for the
+    open question over their primary source ([2] or [4]).
 
     Args:
         temperature_celsius: Temperature in degrees Celsius.
@@ -317,8 +344,8 @@ def calculate_temperature_from_df(
     the nominal 3.0 T instead reads ethylene glycol warm (by about 6 °C on one
     UK Biobank data set; see the module notes). Pass ``ImagingFrequency``.
 
-    TODO(citation): confirm the source of the calibration constants (see the
-    module references).
+    The calibration constants follow [3]; see the module references for the
+    open question over their primary source ([2] or [4]).
 
     Args:
         df: Frequency difference in Hz.
@@ -869,9 +896,9 @@ def fit_multiecho_thermometry(
     The bootstrap describes the noise around the single fit. It cannot detect
     that the single fit itself is on an aliased branch of the beat.
 
-    TODO(citation): add the literature source for the residual bootstrap,
-    the leverage adjustment and the wild bootstrap (see the module
-    references).
+    Residual and wild bootstraps with the design held fixed follow [5]-[7]
+    (module references); the leverage adjustment is the modified-residual
+    scheme described in [5].
 
     Args:
         signal: Multi-echo magnitude signal array. Shape should be (n_echoes,).

@@ -312,6 +312,7 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." MRM 64:239-248, 2010.
 
 2. Raiford, D.S., Fisk, C.L. and Becker, E.D. "Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers." Anal. Chem. 51(12):2050-2051, 1979.
+3. Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H. "Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences." Magn. Reson. Med. 68:319-324, 2012. It gives the calibration used here, T(K) = 466.5 − 102.00·Δδ (ppm), and attributes it to Ammann, Meier and Merbach, J. Magn. Reson. 46:319-321, 1982, not to reference 2. Which is the primary source is still being checked.
 
 ---
 
