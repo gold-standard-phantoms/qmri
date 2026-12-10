@@ -21,8 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal now raise `ValueError` instead of returning a value or a SciPy error; in the image fit
   a non-finite voxel gives NaN for that fit.
 
+- **Thermometry Δf bound (behaviour change).** `lsq_fit_thermometry_signal_model` bounded Δf
+  to 0–1000 Hz; it now bounds it to `identifiable_df_band(echo_times)` by default (or the
+  `df_bounds` passed), moving an out-of-band fit to its exact in-band alias. The fit functions
+  bound Δf to `plausible_temperature_range` (default 273–416 K). Results already inside the band
+  are unchanged.
+- **Ambiguous thermometry results (behaviour change, proposed).** When `alias_ambiguous` is set
+  and neither `expected_temperature_celsius` nor the plausible range excludes the other
+  candidate, `temperature` is NaN and both candidates are in `candidate_temperatures`.
+  `AMBIGUOUS_RESULT_POLICY = "report_fit"` restores the fitted value.
+- The thermometry pipeline uses a sidecar's `ImagingFrequency` directly as the centre frequency.
+
 ### Added
 
+- Thermometry alias handling: `identifiable_df_band`, `plausible_temperature_range`,
+  `expected_temperature_celsius`, and the result fields `alias_ambiguous`, `alias_df`,
+  `alias_temperature`, `df_bounds`, `fitted_temperature`, `candidate_temperatures`,
+  `ambiguity_resolution`, `df_at_bound`, `r_squared_below_threshold` and `flagged`;
+  `ThermometryResultWarning` for flagged results; the pipeline's `flagged_regions`.
+- CLI options `--plausible-range`, `--no-plausible-range`, `--expected-temperature` and
+  `--imaging-frequency` for `qmri thermometry multiecho`.
 - `imaging_frequency_mhz` (DICOM `ImagingFrequency`) as an alternative to
   `magnetic_field_tesla` in the thermometry conversions and fits.
 - Bootstrap result fields `temperature_uncertainty_sd`, `bootstrap_rejected_fraction`,
