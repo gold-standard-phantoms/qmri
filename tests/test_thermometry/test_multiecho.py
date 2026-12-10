@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from qmri.errors.metrics import r_squared as calculate_r_squared
 from qmri.thermometry import multiecho
 
 # Constants used in tests
@@ -849,32 +850,20 @@ def _near_nyquist_params() -> np.ndarray:
     return np.array([1.0, 0.5, 20.0, 25.0, float(df), 30.0])
 
 
-def _case_resampling_temperatures(
-    echo_times: np.ndarray, signal: np.ndarray, n_bootstrap: int, seed: int
+def _mirror_alias(
+    params: np.ndarray, reference_time: float, alias_period: float
 ) -> np.ndarray:
-    """Reproduce the former echo (case) resampling bootstrap.
+    """Return the alias of a fit at Δf' = s - Δf for echo times t0 + m / s.
 
-    Echoes are drawn with replacement, sorted, and refitted from scratch with the
-    default multistart and the former Δf bounds of 0-1000 Hz (before the fit was
-    kept in the identifiable band). Returns the temperatures of resamples passing
-    the default R² threshold.
+    With Δφ' = -Δφ - 360° s t0, cos(2π Δf' t + Δφ') equals cos(2π Δf t + Δφ)
+    at every echo time on the grid, so both give the same magnitude there.
+    Amplitudes and R2* values are unchanged.
     """
-    rng = np.random.default_rng(seed)
-    temperatures = []
-    for _ in range(n_bootstrap):
-        indices = np.sort(rng.choice(echo_times.size, size=echo_times.size))
-        popt, _, r_squared = multiecho._fit_thermometry(
-            echo_times[indices], signal[indices], "multistart", FORMER_DF_BOUNDS
-        )
-        if r_squared >= multiecho.R_SQUARED_THRESHOLD:
-            temperatures.append(
-                float(
-                    multiecho.calculate_temperature_from_df(
-                        popt[4], imaging_frequency_mhz=SIEMENS_3T_MHZ
-                    )
-                )
-            )
-    return np.array(temperatures)
+    alias = np.array(params, dtype=np.float64)
+    alias[4] = alias_period - params[4]
+    phase = -params[5] - 360.0 * alias_period * reference_time
+    alias[5] = (phase + 180.0) % 360.0 - 180.0
+    return alias
 
 
 class TestResidualBootstrap:
@@ -947,13 +936,19 @@ class TestResidualBootstrap:
         """Regression test: echo resampling aliases; the residual bootstrap does not.
 
         32 echoes at 2.16 ms spacing put the Nyquist frequency at 231 Hz, just
-        above the 215 Hz beat. Resampling the echoes drops the ones that pin the
-        beat, and resamples fit an aliased frequency with an R² that passes the
-        threshold, so the spread explodes. The residual bootstrap must instead
-        match the empirical spread of the estimator over independent noise
-        realisations (fitted from the true parameters, so that the reference
-        measures the noise and not the separate question of which alias branch
-        a fit lands on).
+        above the 215 Hz beat. A case resample can drop the echoes that pin the
+        beat. The extreme draw, every even echo twice and no odd echo, is a valid
+        resample: its echoes lie on a 4.32 ms grid, on which the beat has an exact
+        alias at 1/(2 ΔTE) - Δf = 16.1 Hz (180 °C). That alias fits the resample
+        as well as the truth and passes the R² filter, although the full echo
+        train rules it out, so a resample refitted from scratch may report it.
+        The construction is explicit, so the test does not depend on where an
+        optimiser happens to land from a particular start.
+
+        The residual bootstrap keeps the measured echo times. It must match the
+        empirical spread of the estimator over independent noise realisations
+        (fitted from the true parameters, so that the reference measures the
+        noise and not which alias branch a fit lands on).
         """
         params = _near_nyquist_params()
         clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
@@ -976,6 +971,44 @@ class TestResidualBootstrap:
         empirical_sd = float(np.std(empirical, ddof=1))
 
         signal = clean + np.random.default_rng(101).normal(0, NOISE_SD, clean.shape)
+
+        # The old scheme: a case resample of the even echoes, each drawn twice.
+        indices = np.repeat(np.arange(0, NEAR_NYQUIST_ECHO_TIMES.size, 2), 2)
+        times, values = NEAR_NYQUIST_ECHO_TIMES[indices], signal[indices]
+        alias = _mirror_alias(params, float(times[0]), 0.5 / ECHO_SPACING_S)
+        # On the even echoes the alias reproduces the true signal exactly.
+        assert_allclose(
+            multiecho.thermometry_signal_model(times, *alias),
+            multiecho.thermometry_signal_model(times, *params),
+            atol=1e-12,
+        )
+        # The former Δf bounds, as the old scheme refitted with.
+        on_alias, _, alias_r2 = multiecho.lsq_fit_thermometry_signal_model(
+            times, values, list(alias), df_bounds=FORMER_DF_BOUNDS
+        )
+        _, _, truth_r2 = multiecho.lsq_fit_thermometry_signal_model(
+            times, values, list(params), df_bounds=FORMER_DF_BOUNDS
+        )
+        alias_temperature = float(
+            multiecho.calculate_temperature_from_df(
+                on_alias[4], imaging_frequency_mhz=SIEMENS_3T_MHZ
+            )
+        )
+        # A fit 165 °C from the truth, as good as the in-band fit, passes the filter.
+        assert abs(alias_temperature - NEAR_NYQUIST_TEMPERATURE) > 100.0
+        assert_allclose(alias_r2, truth_r2, atol=1e-8)
+        assert alias_r2 >= multiecho.R_SQUARED_THRESHOLD
+        # The odd echoes pin the beat: on the full train the alias fails the filter.
+        full_r2 = float(
+            calculate_r_squared(
+                signal,
+                multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *on_alias),
+            )
+        )
+        assert full_r2 < multiecho.R_SQUARED_THRESHOLD
+
+        # The residual bootstrap: within a factor of 2 of the empirical SD,
+        # with no resample on another alias branch.
         residual = multiecho.fit_multiecho_thermometry(
             signal,
             NEAR_NYQUIST_ECHO_TIMES,
@@ -983,16 +1016,6 @@ class TestResidualBootstrap:
             method="bootstrap",
             n_bootstrap=200,
         )
-        case_temperatures = _case_resampling_temperatures(
-            NEAR_NYQUIST_ECHO_TIMES, signal, n_bootstrap=100, seed=1
-        )
-        case_sd = float(np.std(case_temperatures, ddof=1))
-
-        # The old scheme: aliased resamples pass the R² filter, the spread explodes.
-        assert case_sd > 10 * empirical_sd
-        assert np.max(np.abs(case_temperatures - NEAR_NYQUIST_TEMPERATURE)) > 20.0
-        # The residual bootstrap: within a factor of 2 of the empirical SD,
-        # with no resample on another alias branch.
         ratio = residual.temperature_uncertainty / empirical_sd
         assert 0.5 < ratio < 2.0
         assert residual.bootstrap_temperatures is not None
