@@ -952,11 +952,11 @@ class TestValidInputUnchanged:
         assert_allclose(result.temperature, 24.99999999999997, rtol=1e-9)
         assert_allclose(result.df, 210.82113459358828, rtol=1e-9)
         assert_allclose(result.r_squared, 1.0, rtol=1e-12)
-        assert_allclose(
-            result.fitted_params[:5],
-            [1.0, 0.5, 30.0, 40.0, 210.82113459358828],
-            rtol=1e-9,
-        )
+        # The two components are interchangeable in the model, and which one the
+        # fit labels first varies by platform, so compare (amplitude, R2*) pairs.
+        params = result.fitted_params
+        components = sorted([(params[0], params[2]), (params[1], params[3])])
+        assert_allclose(components, [(0.5, 40.0), (1.0, 30.0)], rtol=1e-9)
 
     def test_noisy_single_and_bootstrap_fits_match_main(self) -> None:
         """A seeded noisy signal gives main's single and bootstrap results."""
