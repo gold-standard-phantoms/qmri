@@ -322,7 +322,13 @@ only for extreme draws.
       tighter `(low, high)` range in °C where the phantom temperature is
       better known, or `None` to bound the fit to the
       band the echo times can identify (`identifiable_df_band`) instead:
-      [0, 1/(2ΔTE)] for one train.
+      [0, 1/(2ΔTE)] for one train. With a range given (the default), the
+      fit is bounded to the range's Δf band alone, not to the identifiable
+      band: at 123.2 MHz the default band is 61.0–233.7 Hz, which crosses
+      the 231.5 Hz fold of a 2.16 ms train and the 200 Hz fold of a 2.5 ms
+      train. A fit that lands outside the band is moved to its in-band alias,
+      and where the band crosses a fold the alias check below flags the
+      result.
     - **Alias check.** Every result carries `alias_ambiguous` and
       `alias_temperature` (the competing candidate). The flag is set when the
       alias lies inside the plausible range too, or when the fitted beat is so
