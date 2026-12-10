@@ -1,8 +1,11 @@
 """Tests for multi-echo dual-resonance thermometry module."""
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from qmri.constants import GAMMA_H as QMRI_GAMMA_H
 from qmri.thermometry import multiecho
 
 # Constants used in tests
@@ -824,3 +827,185 @@ class TestFitMultiEchoThermometryImage:
                 b0,
                 method="nonsense",  # type: ignore[arg-type]
             )
+
+
+# Centre frequency of a Siemens "3 T" scanner (DICOM ImagingFrequency, MHz).
+SIEMENS_3T_IMAGING_FREQUENCY_MHZ = 123.2
+
+
+def _equivalent_b0(imaging_frequency_mhz: float) -> float:
+    """B0 (Tesla) whose gamma * B0 equals the given centre frequency."""
+    return imaging_frequency_mhz * 1e6 / QMRI_GAMMA_H
+
+
+class TestImagingFrequency:
+    """The scanner centre frequency f0 = gamma * B0 can replace B0."""
+
+    @pytest.mark.parametrize("df", [-80.0, 50.0, 120.5, 200.0, 350.0])
+    @pytest.mark.parametrize("f0_mhz", [63.87, 123.2, 127.7, 297.2])
+    def test_temperature_matches_b0_form(self, df: float, f0_mhz: float) -> None:
+        """T from f0 equals T from B0 = f0 / gamma."""
+        from_frequency = multiecho.calculate_temperature_from_df(
+            df, imaging_frequency_mhz=f0_mhz
+        )
+        from_field = multiecho.calculate_temperature_from_df(df, _equivalent_b0(f0_mhz))
+
+        assert_allclose(from_frequency, from_field, rtol=1e-12)
+        assert_allclose(
+            from_frequency, 193.35 - 1.02e8 * abs(df) / (f0_mhz * 1e6), rtol=1e-12
+        )
+
+    @pytest.mark.parametrize("f0_mhz", [63.87, 123.2, 297.2])
+    def test_df_and_uncertainty_match_b0_form(self, f0_mhz: float) -> None:
+        """Δf and u(T) from f0 equal the B0 forms with B0 = f0 / gamma."""
+        b0 = _equivalent_b0(f0_mhz)
+
+        assert_allclose(
+            multiecho.calculate_df_from_temperature(20.0, imaging_frequency_mhz=f0_mhz),
+            multiecho.calculate_df_from_temperature(20.0, b0),
+            rtol=1e-12,
+        )
+        assert_allclose(
+            multiecho.calculate_temperature_uncertainty(
+                0.5, imaging_frequency_mhz=f0_mhz
+            ),
+            multiecho.calculate_temperature_uncertainty(0.5, b0),
+            rtol=1e-12,
+        )
+
+    def test_nominal_3t_on_siemens_reads_warm(self) -> None:
+        """A nominal 3.0 T on a Siemens "3 T" over-reads by the analytical amount."""
+        f0_mhz = SIEMENS_3T_IMAGING_FREQUENCY_MHZ
+        true_temperature = 12.6
+        df = (193.35 - true_temperature) * f0_mhz * 1e6 / 1.02e8
+
+        from_frequency = multiecho.calculate_temperature_from_df(
+            df, imaging_frequency_mhz=f0_mhz
+        )
+        from_nominal = multiecho.calculate_temperature_from_df(df, 3.0)
+
+        assert_allclose(from_frequency, true_temperature, rtol=1e-12)
+        # T_nominal - T_f0 = 1.02e8 |Δf| (1/f0 - 1/(gamma * 3 T))
+        #                  = (193.35 - T) (1 - f0 / (gamma * 3 T))
+        expected_error = (193.35 - true_temperature) * (
+            1 - f0_mhz * 1e6 / (QMRI_GAMMA_H * 3.0)
+        )
+        assert from_nominal - from_frequency > 0
+        assert_allclose(from_nominal - from_frequency, expected_error, rtol=1e-10)
+
+    def test_roundtrip(self) -> None:
+        """Temperature -> Δf -> temperature with the centre frequency."""
+        temperatures = np.array([5.0, 12.6, 25.0, 37.0, 60.0])
+        for f0_mhz in (63.87, SIEMENS_3T_IMAGING_FREQUENCY_MHZ, 297.2):
+            df = multiecho.calculate_df_from_temperature(
+                temperatures, imaging_frequency_mhz=f0_mhz
+            )
+            recovered = multiecho.calculate_temperature_from_df(
+                df, imaging_frequency_mhz=f0_mhz
+            )
+            assert_allclose(recovered, temperatures, rtol=1e-10)
+
+    @pytest.mark.parametrize(
+        "convert",
+        [
+            lambda **kw: multiecho.calculate_temperature_from_df(200.0, **kw),
+            lambda **kw: multiecho.calculate_df_from_temperature(20.0, **kw),
+            lambda **kw: multiecho.calculate_temperature_uncertainty(1.0, **kw),
+        ],
+        ids=["temperature_from_df", "df_from_temperature", "uncertainty"],
+    )
+    def test_conversion_errors(self, convert: Callable[..., object]) -> None:
+        """Both, neither or a non-positive value raise ValueError."""
+        with pytest.raises(ValueError, match="only one"):
+            convert(magnetic_field_tesla=3.0, imaging_frequency_mhz=123.2)
+        with pytest.raises(ValueError, match="either"):
+            convert()
+        for bad in (0.0, -123.2, float("nan")):
+            with pytest.raises(ValueError, match="imaging_frequency_mhz must be"):
+                convert(imaging_frequency_mhz=bad)
+        for bad in (0.0, -3.0):
+            with pytest.raises(ValueError, match="magnetic_field_tesla must be"):
+                convert(magnetic_field_tesla=bad)
+
+    def test_fit_errors(self) -> None:
+        """The fit functions reject both, neither or a non-positive value."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        signal = np.ones(24)
+        volume = np.ones((2, 2, 1, 24))
+        segmentation = np.ones((2, 2, 1), dtype=np.int16)
+
+        with pytest.raises(ValueError, match="only one"):
+            multiecho.fit_multiecho_thermometry(
+                signal, echo_times, 3.0, imaging_frequency_mhz=123.2
+            )
+        with pytest.raises(ValueError, match="either"):
+            multiecho.fit_multiecho_thermometry(signal, echo_times)
+        with pytest.raises(ValueError, match="must be positive"):
+            multiecho.fit_multiecho_thermometry(
+                signal, echo_times, imaging_frequency_mhz=0.0
+            )
+        with pytest.raises(ValueError, match="only one"):
+            multiecho.fit_multiecho_thermometry_image(
+                volume, segmentation, echo_times, 3.0, imaging_frequency_mhz=123.2
+            )
+        with pytest.raises(ValueError, match="either"):
+            multiecho.fit_multiecho_thermometry_image(volume, segmentation, echo_times)
+        with pytest.raises(ValueError, match="must be positive"):
+            multiecho.fit_multiecho_thermometry_image(
+                volume, segmentation, echo_times, -3.0
+            )
+
+    def test_fit_with_frequency_matches_equivalent_b0(self) -> None:
+        """A noiseless fit gives the same temperature with f0 as with f0 / gamma."""
+        f0_mhz = SIEMENS_3T_IMAGING_FREQUENCY_MHZ
+        true_temperature = 12.6
+        echo_times = np.linspace(0.001, 0.024, 24)
+        df = multiecho.calculate_df_from_temperature(
+            true_temperature, imaging_frequency_mhz=f0_mhz
+        )
+        signal = multiecho.thermometry_signal_model(
+            echo_times, 1.0, 0.5, 30.0, 40.0, df, 0.0
+        )
+
+        with_frequency = multiecho.fit_multiecho_thermometry(
+            signal, echo_times, imaging_frequency_mhz=f0_mhz
+        )
+        with_field = multiecho.fit_multiecho_thermometry(
+            signal, echo_times, _equivalent_b0(f0_mhz)
+        )
+
+        assert_allclose(with_frequency.temperature, with_field.temperature, rtol=1e-12)
+        assert_allclose(
+            with_frequency.temperature_uncertainty,
+            with_field.temperature_uncertainty,
+            rtol=1e-12,
+        )
+        assert_allclose(with_frequency.df, with_field.df, rtol=0)
+        assert_allclose(with_frequency.temperature, true_temperature, atol=1e-3)
+
+    def test_image_fit_with_frequency_matches_equivalent_b0(self) -> None:
+        """The image fit gives the same temperatures with f0 as with f0 / gamma."""
+        f0_mhz = SIEMENS_3T_IMAGING_FREQUENCY_MHZ
+        b0 = _equivalent_b0(f0_mhz)
+        echo_times = np.linspace(0.001, 0.024, 24)
+        signal, segmentation = _make_segmented_volume(
+            {1: 12.6, 2: 30.0}, echo_times, b0
+        )
+
+        map_frequency, regions_frequency = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, imaging_frequency_mhz=f0_mhz
+        )
+        map_field, regions_field = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, b0
+        )
+
+        assert_allclose(map_frequency, map_field, rtol=1e-12)
+        for with_frequency, with_field in zip(
+            regions_frequency, regions_field, strict=True
+        ):
+            assert_allclose(
+                with_frequency.temperature, with_field.temperature, rtol=1e-12
+            )
+        assert_allclose(
+            [r.temperature for r in regions_frequency], [12.6, 30.0], atol=1e-3
+        )

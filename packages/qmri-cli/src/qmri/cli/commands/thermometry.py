@@ -82,6 +82,17 @@ def thermometry() -> None:
     help="Magnetic field strength in Tesla. Overrides JSON sidecar detection.",
 )
 @click.option(
+    "--imaging-frequency",
+    "imaging_frequency",
+    type=float,
+    default=None,
+    help=(
+        "Scanner centre frequency in MHz (DICOM ImagingFrequency). Use instead "
+        "of --field-strength: a Siemens '3 T' scanner is about 2.89 T, and a "
+        "nominal 3.0 T reads about 6 degC warm. Overrides JSON sidecar detection."
+    ),
+)
+@click.option(
     "-o",
     "--output-dir",
     type=click.Path(file_okay=False),
@@ -104,6 +115,7 @@ def multiecho(
     n_bootstrap: int,
     df_init: str,
     field_strength: float | None,
+    imaging_frequency: float | None,
     output_dir: str | None,
     output_prefix: str | None,
 ) -> None:
@@ -115,8 +127,11 @@ def multiecho(
     by echo time before fitting.
 
     The temperature calibration is specific to ethylene glycol. The magnetic
-    field strength is read from a JSON sidecar (``ImagingFrequency`` or
-    ``MagneticFieldStrength``) unless ``--field-strength`` is given.
+    field is read from a JSON sidecar (``ImagingFrequency`` or
+    ``MagneticFieldStrength``) unless ``--imaging-frequency`` or
+    ``--field-strength`` is given. Prefer ``--imaging-frequency``: a Siemens
+    "3 T" scanner runs at about 2.89 T, and a nominal 3.0 T reads about 6 °C
+    warm.
 
     \b
     Examples:
@@ -124,11 +139,11 @@ def multiecho(
         qmri thermometry multiecho echoes.nii.gz -e echo_times.txt \
             -s labels.nii.gz -o results/
 
-        # Two echo blocks, bootstrap uncertainty, explicit field strength
+        # Two echo blocks, bootstrap uncertainty, explicit centre frequency
         qmri thermometry multiecho block1.nii.gz block2.nii.gz \
             -e te1.txt -e te2.txt -s labels.nii.gz \
             --method regionwise_bootstrap --n-bootstrap 200 \
-            --field-strength 3.0 -o results/
+            --imaging-frequency 123.2 -o results/
     """
     from qmri.pipelines.thermometry import run_multiecho_thermometry
 
@@ -146,6 +161,8 @@ def multiecho(
     console.print(f"[bold]Multi-echo thermometry ({analysis_method})[/]")
     if verbose and field_strength is not None:
         console.print(f"[dim]Field strength: {field_strength} T[/]")
+    if verbose and imaging_frequency is not None:
+        console.print(f"[dim]Imaging frequency: {imaging_frequency} MHz[/]")
 
     with create_progress("Fitting thermometry") as progress:
         task = progress.add_task("Processing...", total=None)
@@ -157,6 +174,7 @@ def multiecho(
             n_bootstrap=n_bootstrap,
             df_init=df_init_method,
             magnetic_field_tesla=field_strength,
+            imaging_frequency_mhz=imaging_frequency,
             output_dir=output_dir,
             output_prefix=output_prefix,
             save_outputs=True,

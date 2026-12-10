@@ -11,7 +11,7 @@ Example:
         multiecho_files=["echoes.nii.gz"],
         segmentation_file="labels.nii.gz",
         echo_times_files=["echo_times.txt"],
-        magnetic_field_tesla=3.0,
+        imaging_frequency_mhz=123.2,  # DICOM ImagingFrequency
     )
     ```
 """

@@ -35,14 +35,16 @@ import numpy as np
 from qmri.thermometry import multiecho
 
 # Example: Fit synthetic data at known temperature
-magnetic_field = 3.0  # Tesla
+imaging_frequency = 123.2  # MHz, DICOM ImagingFrequency of a Siemens "3 T"
 temperature_true = 25.0  # Celsius
 
 # Generate echo times (24 echoes from 1-24 ms)
 echo_times = np.linspace(0.001, 0.024, 24)
 
 # Calculate expected frequency difference for this temperature
-df = multiecho.calculate_df_from_temperature(temperature_true, magnetic_field)
+df = multiecho.calculate_df_from_temperature(
+    temperature_true, imaging_frequency_mhz=imaging_frequency
+)
 
 # Generate synthetic signal
 signal = multiecho.thermometry_signal_model(
@@ -57,7 +59,7 @@ signal = multiecho.thermometry_signal_model(
 
 # Fit the model to recover temperature
 result = multiecho.fit_multiecho_thermometry(
-    signal, echo_times, magnetic_field, method="single"
+    signal, echo_times, imaging_frequency_mhz=imaging_frequency, method="single"
 )
 
 print(f"Fitted temperature: {result.temperature:.1f} °C")
@@ -116,6 +118,24 @@ recovered_temp = multiecho.calculate_temperature_from_df(df, b0)
 print(f"Recovered temperature: {recovered_temp:.1f}°C")
 ```
 
+!!! warning "Use the scanner centre frequency, not the nominal field strength"
+    The conversion uses $\gamma B_0$, which is the scanner's centre frequency
+    $f_0$ (DICOM ImagingFrequency, (0018,0084)). With $f_0$ in Hz no
+    gyromagnetic ratio is needed:
+
+    $$T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f|}{f_0}$$
+
+    A Siemens "3 T" scanner runs at about 2.89 T (centre frequency about
+    123.2 MHz), so passing the nominal 3.0 T reads about 6 °C warm. Pass
+    ImagingFrequency (in MHz) as `imaging_frequency_mhz` in place of
+    `magnetic_field_tesla`; give exactly one of the two.
+
+    ```python
+    temperature = multiecho.calculate_temperature_from_df(
+        df, imaging_frequency_mhz=123.2
+    )
+    ```
+
 ### MultiEchoResult Dataclass
 
 ```python
@@ -134,7 +154,9 @@ class MultiEchoResult:
 Always check the R² value to assess fit quality:
 
 ```python
-result = multiecho.fit_multiecho_thermometry(signal, echo_times, magnetic_field)
+result = multiecho.fit_multiecho_thermometry(
+    signal, echo_times, imaging_frequency_mhz=imaging_frequency
+)
 
 if result.r_squared > 0.95:
     print(f"Good fit: Temperature = {result.temperature:.1f}°C")
@@ -164,7 +186,7 @@ temperature_map, regions = multiecho.fit_multiecho_thermometry_image(
     signal,
     segmentation,
     echo_times,
-    magnetic_field_tesla=3.0,
+    imaging_frequency_mhz=123.2,  # DICOM ImagingFrequency, MHz
     method="regionwise",
 )
 
@@ -229,9 +251,10 @@ for region in report.regions:
     print(f"region {region.region_id}: {region.temperature:.2f} °C")
 ```
 
-The magnetic field strength is read from a JSON sidecar (`ImagingFrequency` or
-`MagneticFieldStrength`) next to the first image unless `magnetic_field_tesla`
-is supplied explicitly.
+The field is read from a JSON sidecar (`ImagingFrequency` or
+`MagneticFieldStrength`) next to the first image unless `imaging_frequency_mhz`
+or `magnetic_field_tesla` is supplied explicitly. `ImagingFrequency` is used as
+the centre frequency directly; prefer it to a nominal field strength.
 
 The same pipeline is available from the command line — see the
 [CLI Reference](../cli.md#qmri-thermometry-multiecho):
@@ -257,7 +280,7 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 
 1. **Use sufficient echo times**: At least 20+ echoes spanning multiple beat periods
 2. **Check R² values**: Values > 0.95 indicate good fits
-3. **Verify field strength**: Ensure correct B0 value is used
+3. **Use the centre frequency**: Pass ImagingFrequency as `imaging_frequency_mhz` rather than a nominal field strength (a nominal 3.0 T on a Siemens "3 T" reads about 6 °C warm)
 4. **Temperature range**: The ethylene glycol calibration is valid from ~10°C to ~60°C
 5. **SNR requirements**: Higher SNR improves fitting accuracy
 

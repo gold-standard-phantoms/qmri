@@ -241,6 +241,7 @@ qmri thermometry multiecho INPUT_NIFTI... -e ECHO_TIMES -s SEGMENTATION -o OUTPU
 | `--n-bootstrap` | INT | 100 | Number of bootstrap iterations (`regionwise_bootstrap` only). |
 | `--df-init` | `multistart` / `fixed` / `lombscargle` | `multistart` | Frequency starting-value strategy for the fit (see below). |
 | `-b`, `--field-strength` | FLOAT | None | Magnetic field strength in Tesla. Overrides JSON sidecar detection. |
+| `--imaging-frequency` | FLOAT | None | Scanner centre frequency in MHz (DICOM ImagingFrequency). Use instead of `--field-strength` (see below). Overrides JSON sidecar detection. |
 | `-o`, `--output-dir` | PATH | Directory of the first input image | Output directory. |
 | `--output-prefix` | STRING | Stem of the first input image | Output filename prefix. |
 
@@ -274,10 +275,15 @@ the default as cheap insurance against the aliasing failure on other protocols.
 
 #### Field Strength Detection
 
-The temperature calibration is specific to ethylene glycol and depends on the
-magnetic field strength $B_0$. Unless `--field-strength` is given, $B_0$ is read
-from a JSON sidecar next to the first input image, using `ImagingFrequency`
-(divided by the proton gyromagnetic ratio) or `MagneticFieldStrength`.
+The temperature calibration is specific to ethylene glycol and depends on
+$\gamma B_0$, which is the scanner's centre frequency $f_0$. Unless
+`--imaging-frequency` or `--field-strength` is given, the field is read from a
+JSON sidecar next to the first input image, using `ImagingFrequency` (passed
+through as $f_0$) or `MagneticFieldStrength`.
+
+Prefer `--imaging-frequency` (DICOM ImagingFrequency, (0018,0084)) to
+`--field-strength`. A Siemens "3 T" scanner runs at about 2.89 T (centre
+frequency about 123.2 MHz), so a nominal 3.0 T reads about 6 °C warm.
 
 #### Output
 
@@ -291,11 +297,11 @@ from a JSON sidecar next to the first input image, using `ImagingFrequency`
 qmri thermometry multiecho echoes.nii.gz -e echo_times.txt \
     -s labels.nii.gz -o results/
 
-# Two echo blocks, bootstrap uncertainty, explicit field strength
+# Two echo blocks, bootstrap uncertainty, explicit centre frequency
 qmri thermometry multiecho block1.nii.gz block2.nii.gz \
     -e te1.txt -e te2.txt -s labels.nii.gz \
     --method regionwise_bootstrap --n-bootstrap 200 \
-    --field-strength 3.0 -o results/
+    --imaging-frequency 123.2 -o results/
 ```
 
 ---
