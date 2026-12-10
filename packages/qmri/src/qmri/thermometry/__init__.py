@@ -7,6 +7,8 @@ This module provides functions for:
 """
 
 from qmri.thermometry.multiecho import (
+    ALIAS_AMBIGUITY_SIGMAS,
+    DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
     R_SQUARED_THRESHOLD,
     RANDOM_SEED,
     DfInitMethod,
@@ -18,6 +20,7 @@ from qmri.thermometry.multiecho import (
     calculate_temperature_uncertainty,
     fit_multiecho_thermometry,
     fit_multiecho_thermometry_image,
+    identifiable_df_band,
     lsq_fit_thermometry_signal_model,
     thermometry_signal_model,
 )
@@ -35,6 +38,8 @@ __all__ = [
     "calculate_temperature",
     "signal_phase_shift",
     # Multi-echo thermometry
+    "ALIAS_AMBIGUITY_SIGMAS",
+    "DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE",
     "R_SQUARED_THRESHOLD",
     "RANDOM_SEED",
     "DfInitMethod",
@@ -46,6 +51,7 @@ __all__ = [
     "calculate_temperature_uncertainty",
     "fit_multiecho_thermometry",
     "fit_multiecho_thermometry_image",
+    "identifiable_df_band",
     "lsq_fit_thermometry_signal_model",
     "thermometry_signal_model",
 ]

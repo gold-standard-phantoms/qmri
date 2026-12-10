@@ -274,6 +274,17 @@ grids).
 On the bundled phantom data all three agree to within ~0.3 °C; `multistart` is
 the default as cheap insurance against the aliasing failure on other protocols.
 
+#### Aliasing Near the Nyquist Frequency
+
+With evenly spaced echoes a beat at Δf and one at 1/ΔTE − Δf fit the magnitude
+data equally well. The command bounds the fit to the beat frequencies of
+273–416 K (about 0 to 143 °C), the stated validity range of the ethylene glycol
+calibration, and each region in the JSON report carries `alias_ambiguous` and
+`alias_temperature`. `alias_ambiguous` is `true` when the competing alias cannot
+be excluded, for example a phantom below about 8 °C on a 2.16 ms echo train at
+123.2 MHz; `alias_temperature` is the other candidate. See the
+[user guide](user-guide/thermometry.md#aliasing-near-the-nyquist-frequency).
+
 #### Field Strength Detection
 
 The temperature calibration is specific to ethylene glycol and depends on the
@@ -289,7 +300,8 @@ UK Biobank data set the nominal 3.0 T read ethylene glycol about 6 °C warm.
 #### Output
 
 - A temperature-map NIfTI (°C) co-located with the segmentation.
-- A JSON report with per-region temperatures, uncertainties and fit parameters.
+- A JSON report with per-region temperatures, uncertainties, fit parameters and
+  the alias check (`alias_ambiguous`, `alias_temperature`).
 
 #### Examples
 

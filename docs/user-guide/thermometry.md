@@ -131,6 +131,11 @@ class MultiEchoResult:
     temperature_uncertainty_sd: float | None    # plain SD of bootstrap temperatures
     bootstrap_rejected_fraction: float | None   # fraction below the R² threshold
     bootstrap_temperatures: NDArray | None      # accepted bootstrap temperatures
+    # Alias check (see "Aliasing Near the Nyquist Frequency"):
+    alias_ambiguous: bool                       # competing alias not excluded
+    alias_df: float | None                      # competing alias (Hz)
+    alias_temperature: float | None             # its temperature (°C)
+    df_bounds: tuple[float, float] | None       # Δf band the fit was bounded to
 ```
 
 ### Field Strength and Centre Frequency
@@ -167,13 +172,52 @@ Nyquist frequency of the echo train (about 216 Hz at a Siemens 3 T, against
 231 Hz for 32 echoes at 2.16 ms spacing), so a resample that drops the echoes
 pinning the beat can fit an aliased frequency with an R² near 1.
 
-!!! warning "Uniform echo spacing cannot tell Δf from 1/ΔTE − Δf"
+### Aliasing Near the Nyquist Frequency
+
+!!! warning "Evenly spaced echoes cannot tell Δf from 1/ΔTE − Δf"
     With evenly spaced echoes, a beat at Δf and one at 1/ΔTE − Δf give the
-    same magnitude samples (the phase term absorbs the difference). Near the
-    Nyquist frequency both lie in the plausible range: at 2.16 ms spacing and
-    123.2 MHz, 215 Hz (15 °C) and 248 Hz (about −12 °C) fit equally well.
-    Check that the fitted temperature is physically plausible. The bootstrap
-    describes the noise around the single fit and cannot detect this.
+    same magnitude samples (the free phase term absorbs the difference), so
+    the data cannot choose between them. At 2.16 ms spacing and 123.2 MHz,
+    215 Hz (15 °C) and 248 Hz (about −12 °C) fit equally well. The bootstrap
+    describes the noise around the single fit and cannot detect this, so the
+    fit applies prior knowledge instead:
+
+    - **Plausible range.** The fit is bounded to the beat frequencies of
+      `plausible_temperature_range`, by default 273–416 K (about 0 to
+      143 °C), the range over which the calibration is stated to be well
+      characterised. Pass a tighter `(low, high)` range in °C where the
+      phantom temperature is better known, or `None` to bound the fit to the
+      band the echo times can identify (`identifiable_df_band`) instead:
+      [0, 1/(2ΔTE)] for one train.
+    - **Alias check.** Every result carries `alias_ambiguous` and
+      `alias_temperature` (the competing candidate). The flag is set when the
+      alias lies inside the plausible range too, or when the fitted beat is so
+      close to the Nyquist frequency that the two candidates are within noise
+      or within the echo train's frequency resolution (1 / span) of each
+      other. On a 32-echo 2.16 ms train at 123.2 MHz that is below about 8 °C;
+      the 0 °C end of the default range (about 233.7 Hz) even lies above the
+      231.5 Hz Nyquist frequency, so a phantom near 0 °C has both candidates
+      inside the range. Treat a flagged temperature as unresolved.
+
+    Interleaving two echo trains offset by half a spacing makes the combined
+    echo times evenly spaced at ΔTE/2, which doubles the identifiable band to
+    [0, 1/ΔTE] and removes the ambiguity for cold phantoms. Other echo-time
+    schemes are handled from their sampling pattern; irregular echo times
+    have no exact alias and keep the fit's general 0–1000 Hz bound.
+
+```python
+result = multiecho.fit_multiecho_thermometry(
+    signal,
+    echo_times,
+    imaging_frequency_mhz=123.2,
+    plausible_temperature_range=(10.0, 30.0),  # a tighter, known range
+)
+if result.alias_ambiguous:
+    print(
+        f"Unresolved: {result.temperature:.1f} °C or "
+        f"{result.alias_temperature:.1f} °C"
+    )
+```
 
 ### Fit Quality Assessment
 
@@ -304,7 +348,7 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. **Use sufficient echo times**: At least 20+ echoes spanning multiple beat periods
 2. **Check R² values**: Values > 0.95 indicate good fits
 3. **Verify field strength**: Ensure correct B0 value is used
-4. **Temperature range**: The ethylene glycol calibration is valid from ~10°C to ~60°C
+4. **Temperature range**: The calibration is stated to be well characterised from 273 to 416 K (about 0 to 143 °C; Spees et al., reference 3, citing Van Geet 1968 and Ammann et al. 1982), and the fit is bounded to that range by default. Pass a tighter `plausible_temperature_range` where you can.
 5. **SNR requirements**: Higher SNR improves fitting accuracy
 
 ### References
@@ -312,7 +356,7 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." MRM 64:239-248, 2010.
 
 2. Raiford, D.S., Fisk, C.L. and Becker, E.D. "Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers." Anal. Chem. 51(12):2050-2051, 1979.
-3. Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H. "Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences." Magn. Reson. Med. 68:319-324, 2012. It gives the calibration used here, T(K) = 466.5 − 102.00·Δδ (ppm), and attributes it to Ammann, Meier and Merbach, J. Magn. Reson. 46:319-321, 1982, not to reference 2. Which is the primary source is still being checked.
+3. Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H. "Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences." Magn. Reson. Med. 68:319-324, 2012. It gives the calibration used here, T(K) = 466.5 − 102.00·Δδ (ppm), and attributes it to Ammann, Meier and Merbach, J. Magn. Reson. 46:319-321, 1982, not to reference 2. Which is the primary source is still being checked. It also states the range over which the thermometer is well characterised, 273–416 K, citing Van Geet, A.L., Anal. Chem. 40(14):2227–2229, 1968, and Ammann et al.; that range is the default `plausible_temperature_range`.
 
 ---
 

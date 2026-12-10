@@ -49,6 +49,64 @@ Uncertainty:
     resample that loses the echoes pinning the beat can fit an aliased
     frequency with an R² close to 1.
 
+Aliasing of the beat frequency:
+    Only the magnitude is fitted, and the phase offset $\Delta\phi$ is free.
+    If the echo times all lie on a grid $t_n = t_0 + m_n g$, then for any
+    integer $k$ the frequency $\Delta f' = k/g \pm \Delta f$ with the phase
+    $\Delta\phi' = \pm\Delta\phi - 2\pi k t_0 / g$ gives
+    $\cos(2\pi \Delta f' t_n + \Delta\phi') = \cos(2\pi \Delta f t_n +
+    \Delta\phi)$ at every echo, so the two fits have exactly the same
+    residuals. The data cannot tell them apart; only prior knowledge can.
+    The frequencies are folded at multiples of $1/(2g)$, so the beat is
+    identifiable only within $[0, 1/(2g)]$, the Nyquist band of the grid.
+
+    - Evenly spaced echoes (one train, spacing $\Delta TE$): $g = \Delta TE$,
+      and the band is the usual Nyquist band $[0, 1/(2\Delta TE)]$. With
+      32 echoes from 1.0 ms at 2.16 ms (231.5 Hz) and a 215.4 Hz beat
+      (15 °C at 123.2 MHz), the alias 1/ΔTE − Δf = 247.6 Hz reads −11.6 °C
+      and fits equally well.
+    - Two interleaved trains offset by half a spacing: the combined echo
+      times are evenly spaced at $\Delta TE/2$, so the band doubles to
+      $[0, 1/\Delta TE]$. At $k/\Delta TE$ with $k$ odd the two trains see
+      the beat in antiphase, so that alias is broken.
+    - In general the alias period $s$ is found from the sampling window
+      $W(s) = |\frac{1}{N}\sum_n e^{2\pi i s t_n}|$: a shift of the beat by
+      $s$ leaves all echoes in phase with each other exactly when
+      $W(s) = 1$. The smallest $s > 0$ beyond the central lobe with
+      $W(s) \geq 0.9$ is taken as the alias period, and is refined to the
+      best-fitting grid spacing $g = 1/s$. A threshold below 1 also catches
+      near-grids (for example rounded echo times, or two trains offset by a
+      small fraction of a spacing) whose alias fits almost as well; it
+      errs towards the narrower band. Echo times with no such $s$ below
+      2000 Hz (irregular sampling) have no exact alias; the fit keeps its
+      former 0–1000 Hz bound there.
+
+    Two constraints use this:
+
+    - ``plausible_temperature_range`` (default
+      :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE`, 273–416 K, the stated
+      validity range of the calibration; see [3]) is converted to a Δf band
+      through the calibration and the centre frequency, and the fit is
+      bounded to it. ``None`` switches it off, and the fit is bounded to the
+      identifiable band $[0, 1/(2g)]$ instead.
+    - Every fit is checked for an alias it cannot exclude. If an alias of the
+      fitted Δf lies inside the band (possible when the band crosses a fold,
+      for example a phantom near 0 °C at 123.2 MHz with 2.16 ms spacing,
+      where the 0 °C end of the default band, about 233.7 Hz, lies above the
+      231.5 Hz Nyquist frequency), or if the fitted Δf is close to a fold,
+      the result sets ``alias_ambiguous`` and gives the other candidate in
+      ``alias_temperature``. Close means within
+      :data:`ALIAS_AMBIGUITY_SIGMAS` standard uncertainties, or closer than
+      half the frequency resolution of the echo train, 1 / (2 × span): the
+      beat and its mirror image are then less than one cycle over the train
+      apart, the beat shows only as a slow modulation that the fit confounds
+      with R2* decay, and the covariance uncertainty understates the error.
+      For the 2.16 ms train above (span 67 ms) that is within 7.5 Hz of
+      231.5 Hz, below about 8 °C at 123.2 MHz.
+
+    The sampling argument above is ours, from the signal model; it is
+    checked by the tests rather than taken from the references.
+
 References:
     .. [1] Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. (2010),
            Absolute MR thermometry using time-domain analysis of multi-gradient-echo
@@ -66,7 +124,14 @@ References:
            319-324. https://doi.org/10.1002/mrm.23201
            States the calibration as T(K) = 466.5 - 102.00 * (dv / v0 * 1e6),
            with v0 the 1H resonance frequency in the magnet (193.35 °C and 1.02e8
-           here), and attributes it to [4], not to [2].
+           here), and attributes it to [4], not to [2]. Also the source of the
+           validity range used as the default plausible range: "Over the range
+           from 273 to 416 K, this NMR chemical-shift thermometer is
+           well-characterized and accurately measures temperature to within
+           ± 0.5 °C". That statement is second-hand: [3] cites it to Van Geet,
+           A.L. (1968), Calibration of the methanol and glycol nuclear magnetic
+           resonance thermometers with a static thermistor probe, Analytical
+           Chemistry 40(14): 2227-2229, and to [4].
 
     .. [4] Ammann, C., Meier, P. and Merbach, A.E. (1982), A simple multinuclear
            NMR thermometer. J. Magn. Reson., 46: 319-321.
@@ -107,6 +172,8 @@ from scipy.optimize import curve_fit
 from scipy.signal import lombscargle
 
 __all__ = [
+    "ALIAS_AMBIGUITY_SIGMAS",
+    "DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE",
     "MAD_TO_SD",
     "R_SQUARED_THRESHOLD",
     "RANDOM_SEED",
@@ -122,6 +189,7 @@ __all__ = [
     "lsq_fit_thermometry_signal_model",
     "fit_multiecho_thermometry",
     "fit_multiecho_thermometry_image",
+    "identifiable_df_band",
 ]
 
 # Constants
@@ -159,6 +227,40 @@ _DF_UPPER_BOUND: float = 1000.0
 
 _DEFAULT_DF_GUESS: float = 100.0
 """Fallback starting value for the frequency difference (Hz)."""
+
+DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE: tuple[float, float] = (
+    273.0 - 273.15,
+    416.0 - 273.15,
+)
+"""Default plausible temperature range (°C): 273-416 K, about 0 to 143 °C.
+
+The range over which the ethylene glycol calibration is stated to be
+well characterised (reference [3] of the module, citing Van Geet 1968 and
+[4]). The beat-frequency fit is bounded to the corresponding Δf band.
+"""
+
+ALIAS_AMBIGUITY_SIGMAS: float = 2.0
+"""Distance from a fold, in standard uncertainties of Δf, that flags an alias.
+
+When the fitted Δf lies within this many standard uncertainties of a folding
+frequency (a multiple of the Nyquist frequency of the echo-time grid), noise
+alone could have carried the beat across the fold, and the result sets
+``alias_ambiguous``. The flag is also set, whatever the uncertainty, when
+the fitted Δf is within half the frequency resolution of the echo train,
+1 / (2 × span), of a fold; see the module notes on aliasing.
+"""
+
+_ABSOLUTE_ZERO_CELSIUS: float = -273.15
+"""Absolute zero in °C; the lowest temperature a plausible range may start at."""
+
+_CALIBRATION_ZERO_DF_CELSIUS: float = 193.35
+"""Temperature (°C) at which the calibration gives Δf = 0."""
+
+_ALIAS_WINDOW_THRESHOLD: float = 0.9
+"""Sampling-window value |W(s)| at or above which a shift s counts as an alias."""
+
+_DUPLICATE_ECHO_TIME_S: float = 1e-6
+"""Echo times closer than this (seconds) are treated as the same echo time."""
 
 DfInitMethod = Literal["multistart", "fixed", "lombscargle"]
 """Strategy for choosing the frequency-difference starting value of the fit.
@@ -421,22 +523,280 @@ def calculate_temperature_uncertainty(
     return (1.02e8 * df_uncertainty) / centre_frequency_hz
 
 
-def _fit_bounds(max_amplitude: float) -> tuple[list[float], list[float]]:
+def _sampling_window(
+    times: NDArray[np.floating], shifts: NDArray[np.floating]
+) -> NDArray[np.float64]:
+    """Return |mean exp(2πi s t)| over the echo times for each shift s (Hz)."""
+    phase = 2.0 * np.pi * np.outer(shifts, times)
+    window: NDArray[np.float64] = np.abs(np.mean(np.exp(1j * phase), axis=1))
+    return window
+
+
+def _alias_period_hz(echo_times: NDArray[np.floating]) -> float | None:
+    """Return the alias period of the echo-time sampling, or ``None``.
+
+    The alias period is the smallest shift s > 0 (outside the central lobe of
+    the sampling window) at which every echo time sees the same phase, so
+    that Δf and s ± Δf fit the magnitude data equally well. For evenly spaced
+    echoes it is 1 / ΔTE. It is found as the first peak of the sampling
+    window that reaches :data:`_ALIAS_WINDOW_THRESHOLD`, and refined by a
+    least-squares fit of the echo times to a grid t0 + m g, s = 1 / g. See the
+    module notes on aliasing.
+
+    Args:
+        echo_times: Echo times in seconds.
+
+    Returns:
+        The alias period in Hz, or ``None`` if there are fewer than two
+        distinct echo times or no alias period up to twice the Δf upper bound
+        (irregular sampling).
+    """
+    times = np.sort(np.asarray(echo_times, dtype=np.float64).ravel())
+    times = times[np.isfinite(times)]
+    if times.size < 2:
+        return None
+    distinct = np.concatenate(([True], np.diff(times) > _DUPLICATE_ECHO_TIME_S))
+    offsets = times[distinct] - times[distinct][0]
+    if offsets.size < 2:
+        return None
+    # The window's peaks are about 1 / span wide, so sample it ten times finer.
+    step = 0.1 / float(offsets[-1])
+    shifts = np.arange(step, 2.0 * _DF_UPPER_BOUND + step, step)
+    window = _sampling_window(offsets, shifts)
+    below = np.flatnonzero(window < _ALIAS_WINDOW_THRESHOLD)
+    if below.size == 0:
+        return None
+    above = np.flatnonzero(window[below[0] :] >= _ALIAS_WINDOW_THRESHOLD)
+    if above.size == 0:
+        return None
+    start = int(below[0] + above[0])
+    end = start
+    while end + 1 < window.size and window[end + 1] >= _ALIAS_WINDOW_THRESHOLD:
+        end += 1
+    peak = start + int(np.argmax(window[start : end + 1]))
+    coarse = float(shifts[peak])
+    # Refine: least-squares grid spacing for the grid indices at this shift.
+    multiples = np.round(offsets * coarse)
+    refined = 1.0 / (float(multiples @ offsets) / float(multiples @ multiples))
+    if _sampling_window(offsets, np.array([refined]))[0] >= window[peak]:
+        return refined
+    return coarse
+
+
+def identifiable_df_band(echo_times: NDArray[np.floating]) -> tuple[float, float]:
+    """Return the beat-frequency band the echo times can identify (Hz).
+
+    With echo times on a grid of spacing g, a beat at Δf and its aliases at
+    k / g ± Δf fit the magnitude data equally well, so Δf is identifiable
+    only within the Nyquist band [0, 1 / (2 g)] (see the module notes on
+    aliasing). For evenly spaced echoes this is [0, 1 / (2 ΔTE)]; for two
+    trains interleaved by half a spacing, [0, 1 / ΔTE]. Irregular echo times
+    with no alias give the fit's general bound, [0, 1000] Hz.
+
+    Args:
+        echo_times: Echo times in seconds.
+
+    Returns:
+        The (lower, upper) band in Hz; the upper end is at most 1000 Hz.
+
+    Example:
+        ```python
+        import numpy as np
+        from qmri.thermometry.multiecho import identifiable_df_band
+
+        echo_times = 1.0e-3 + 2.16e-3 * np.arange(32)
+        print(identifiable_df_band(echo_times))  # (0.0, 231.48...)
+        ```
+    """
+    period = _alias_period_hz(np.asarray(echo_times, dtype=np.float64))
+    if period is None:
+        return 0.0, _DF_UPPER_BOUND
+    return 0.0, min(period / 2.0, _DF_UPPER_BOUND)
+
+
+def _validate_temperature_range(
+    temperature_range: tuple[float, float],
+) -> tuple[float, float]:
+    """Check a plausible temperature range and return it as two floats.
+
+    Args:
+        temperature_range: ``(low, high)`` in °C.
+
+    Returns:
+        ``(low, high)`` as floats.
+
+    Raises:
+        ValueError: If the range is not a pair of finite numbers with
+            low < high, if low is below absolute zero, or if high is at or
+            above 193.35 °C, where the calibration gives Δf <= 0.
+    """
+    try:
+        low, high = (float(value) for value in temperature_range)
+    except (TypeError, ValueError) as error:
+        msg = (
+            "plausible_temperature_range must be a (low, high) pair of "
+            f"temperatures in °C, got {temperature_range!r}."
+        )
+        raise ValueError(msg) from error
+    if not (np.isfinite(low) and np.isfinite(high)) or low >= high:
+        msg = (
+            "plausible_temperature_range must be finite with low < high, got "
+            f"{temperature_range!r}."
+        )
+        raise ValueError(msg)
+    if low < _ABSOLUTE_ZERO_CELSIUS or high >= _CALIBRATION_ZERO_DF_CELSIUS:
+        msg = (
+            "plausible_temperature_range must lie between "
+            f"{_ABSOLUTE_ZERO_CELSIUS} °C and {_CALIBRATION_ZERO_DF_CELSIUS} °C "
+            f"(where the calibration gives Δf = 0), got {temperature_range!r}."
+        )
+        raise ValueError(msg)
+    return low, high
+
+
+def _df_bounds(
+    echo_times: NDArray[np.floating],
+    plausible_temperature_range: tuple[float, float] | None,
+    centre_frequency_mhz: float,
+) -> tuple[float, float]:
+    """Return the Δf band (Hz) that the fit is bounded to.
+
+    Args:
+        echo_times: Echo times in seconds.
+        plausible_temperature_range: ``(low, high)`` in °C, or ``None`` for the
+            identifiable band of the echo times.
+        centre_frequency_mhz: Scanner centre frequency in MHz.
+
+    Returns:
+        ``(lower, upper)`` in Hz. The high temperature gives the lower end.
+    """
+    if plausible_temperature_range is None:
+        return identifiable_df_band(echo_times)
+    low, high = _validate_temperature_range(plausible_temperature_range)
+    return (
+        float(
+            calculate_df_from_temperature(
+                high, imaging_frequency_mhz=centre_frequency_mhz
+            )
+        ),
+        float(
+            calculate_df_from_temperature(
+                low, imaging_frequency_mhz=centre_frequency_mhz
+            )
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _AliasCheck:
+    """Outcome of checking a fitted Δf for aliases it cannot exclude.
+
+    Attributes:
+        ambiguous: Whether an alias cannot be excluded.
+        alternative_df: The competing alias (Hz), or ``None`` without an
+            alias period or a finite Δf.
+    """
+
+    ambiguous: bool
+    alternative_df: float | None
+
+
+@dataclass(frozen=True)
+class _EchoSampling:
+    """Sampling properties of the echo times used by the alias check.
+
+    Attributes:
+        alias_period: Alias period s (Hz), or ``None`` (irregular sampling).
+        span: Last minus first echo time (s).
+    """
+
+    alias_period: float | None
+    span: float
+
+
+def _echo_sampling(echo_times: NDArray[np.floating]) -> _EchoSampling:
+    """Return the alias period and the span of the echo times."""
+    times = np.asarray(echo_times, dtype=np.float64)
+    span = float(np.max(times) - np.min(times)) if times.size else 0.0
+    return _EchoSampling(_alias_period_hz(times), span)
+
+
+def _check_alias(
+    df: float,
+    df_uncertainty: float,
+    df_bounds: tuple[float, float],
+    sampling: _EchoSampling,
+) -> _AliasCheck:
+    """Check a fitted Δf against its aliases.
+
+    The aliases of Δf are |k s ± Δf| for integer k, with s the alias period.
+    If any of them lies inside the fit's Δf band, the band cannot exclude it:
+    the result is ambiguous and the nearest such alias is the alternative.
+    Otherwise the alternative is the mirror image of Δf about the nearest
+    fold f_k = k s / 2 (k >= 1), 2 f_k - Δf, and the result is ambiguous when
+    the distance d from Δf to that fold is small, by either of two tests:
+
+    - noise: d <= :data:`ALIAS_AMBIGUITY_SIGMAS` × ``df_uncertainty``;
+    - resolution: the pair, 2 d apart, is closer than the frequency
+      resolution of the echo train, 1 / span, so d < 1 / (2 span). Near a
+      fold the beat appears in the samples as a slow modulation at d, under
+      half a cycle over the train, which the fit confounds with the R2*
+      decay. The covariance uncertainty then understates the error, so the
+      noise test alone misses it.
+
+    Args:
+        df: Fitted frequency difference (Hz).
+        df_uncertainty: Its standard uncertainty (Hz); NaN never flags by
+            the noise test.
+        df_bounds: The band the fit was bounded to (Hz).
+        sampling: Alias period and span of the echo times.
+
+    Returns:
+        The ambiguity flag and the alternative Δf.
+    """
+    alias_period = sampling.alias_period
+    if alias_period is None or not np.isfinite(df):
+        return _AliasCheck(False, None)
+    lower, upper = df_bounds
+    tolerance = 1e-9 * alias_period
+    n_max = int(np.ceil((upper + df) / alias_period)) + 1
+    in_band = [
+        candidate
+        for k in range(-n_max, n_max + 1)
+        for candidate in (abs(k * alias_period + df), abs(k * alias_period - df))
+        if abs(candidate - df) > tolerance
+        and lower - tolerance <= candidate <= upper + tolerance
+    ]
+    if in_band:
+        return _AliasCheck(True, min(in_band, key=lambda c: abs(c - df)))
+    fold_index = max(1, round(2.0 * df / alias_period))
+    alternative = fold_index * alias_period - df
+    distance_to_fold = abs(df - fold_index * alias_period / 2.0)
+    unresolved = sampling.span > 0 and distance_to_fold < 0.5 / sampling.span
+    within_noise = distance_to_fold <= ALIAS_AMBIGUITY_SIGMAS * df_uncertainty
+    return _AliasCheck(bool(unresolved or within_noise), alternative)
+
+
+def _fit_bounds(
+    max_amplitude: float,
+    df_bounds: tuple[float, float] = (0.0, _DF_UPPER_BOUND),
+) -> tuple[list[float], list[float]]:
     """Return the (lower, upper) parameter bounds of the signal-model fit.
 
     Args:
         max_amplitude: Largest signal value, which scales the amplitude bounds.
+        df_bounds: ``(lower, upper)`` bounds on the frequency difference (Hz).
 
     Returns:
         Lower and upper bounds for [A1, A2, R2*1, R2*2, df, dphi_deg].
     """
-    lower = [0.0, 0.0, 1e-3, 1e-3, 0.0, -360.0]
+    lower = [0.0, 0.0, 1e-3, 1e-3, float(df_bounds[0]), -360.0]
     upper = [
         10 * max_amplitude,
         10 * max_amplitude,
         1000.0,
         1000.0,
-        _DF_UPPER_BOUND,
+        float(df_bounds[1]),
         360.0,
     ]
     return lower, upper
@@ -446,17 +806,34 @@ def lsq_fit_thermometry_signal_model(
     echo_times: NDArray[np.floating],
     signal_values: NDArray[np.floating],
     initial_guess: list[float],
+    *,
+    df_bounds: tuple[float, float] | None = None,
 ) -> tuple[NDArray[np.floating], NDArray[np.floating], float]:
     """Perform least squares fit of the dual-resonance signal model.
 
     Fits the signal data to the thermometry signal model using
-    scipy.optimize.curve_fit with bounded parameters.
+    scipy.optimize.curve_fit with bounded parameters. The returned frequency
+    difference lies in ``df_bounds``; by default that is the band the echo
+    times can identify (:func:`identifiable_df_band`), so the fit does not
+    return an alias above the Nyquist frequency of the echo-time grid.
+
+    The fit is first run with the general bounds (Δf in [0, 1000] Hz, or up
+    to the band's upper end if that is higher), so a fit that lands in
+    ``df_bounds`` is the same as without them. A fit that lands outside is
+    moved into the band: on an echo-time grid, to its exact alias in the
+    band (same residuals; see the module notes), polished with Δf bounded to
+    the band; otherwise, and as a competing candidate, by a refit with Δf
+    bounded to the band from the starting values. The best in-band candidate
+    by R² is returned. Starting from the alias avoids the fit sticking at
+    the band edge when the data's optimum lies just across a fold.
 
     Args:
         echo_times: Array of echo times in seconds.
         signal_values: Array of signal values at each echo time.
         initial_guess: Initial parameter estimates
             [amplitude_1, amplitude_2, r2star_1, r2star_2, df, dphi_deg].
+        df_bounds: ``(lower, upper)`` bounds on the frequency difference in
+            Hz, or ``None`` (default) for :func:`identifiable_df_band`.
 
     Returns:
         Tuple containing:
@@ -487,29 +864,144 @@ def lsq_fit_thermometry_signal_model(
         print(f"R²: {r2:.4f}")
         ```
     """
-    bounds = _fit_bounds(float(np.max(signal_values)))
+    echo_times = np.asarray(echo_times, dtype=np.float64)
+    signal_values = np.asarray(signal_values, dtype=np.float64)
+    if df_bounds is None:
+        df_bounds = identifiable_df_band(echo_times)
+    band = (float(df_bounds[0]), float(df_bounds[1]))
+    max_signal = float(np.max(signal_values))
+    general = (0.0, max(_DF_UPPER_BOUND, band[1]))
+
+    popt, pcov = _curve_fit_or_nan(
+        echo_times,
+        signal_values,
+        [float(value) for value in initial_guess],
+        _fit_bounds(max_signal, general),
+    )
+    if np.all(np.isfinite(popt)) and not _df_in_band(float(popt[4]), band):
+        band_bounds = _fit_bounds(max_signal, band)
+        starts: list[list[float]] = []
+        alias_period = _alias_period_hz(echo_times)
+        if alias_period is not None:
+            aliased = _alias_params_in_band(
+                popt, float(np.min(echo_times)), alias_period, band
+            )
+            if aliased is not None:
+                starts.append(aliased)
+        starts.append(
+            [
+                float(value)
+                for value in np.clip(initial_guess, band_bounds[0], band_bounds[1])
+            ]
+        )
+        best: tuple[NDArray[np.floating], NDArray[np.floating], float] | None = None
+        for start in starts:
+            candidate, candidate_cov = _curve_fit_or_nan(
+                echo_times, signal_values, start, band_bounds
+            )
+            candidate_r2 = _r_squared_or_nan(echo_times, signal_values, candidate)
+            if best is None or (
+                np.isfinite(candidate_r2)
+                and (not np.isfinite(best[2]) or candidate_r2 > best[2])
+            ):
+                best = (candidate, candidate_cov, candidate_r2)
+        assert best is not None  # starts is never empty
+        return best
+
+    return popt, pcov, _r_squared_or_nan(echo_times, signal_values, popt)
+
+
+def _curve_fit_or_nan(
+    echo_times: NDArray[np.floating],
+    signal_values: NDArray[np.floating],
+    start: list[float],
+    bounds: tuple[list[float], list[float]],
+) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
+    """Run the bounded curve fit, returning NaN arrays if it does not converge."""
     try:
         popt, pcov, *_ = curve_fit(
             thermometry_signal_model,
             echo_times,
             signal_values,
-            p0=initial_guess,
+            p0=start,
             bounds=bounds,
             maxfev=10000,
         )
     except RuntimeError:
-        popt = np.array([np.nan] * len(initial_guess), dtype=np.float64)
-        pcov = np.full((len(initial_guess), len(initial_guess)), np.nan)
+        popt = np.array([np.nan] * len(start), dtype=np.float64)
+        pcov = np.full((len(start), len(start)), np.nan)
+    return popt, pcov
 
-    r_squared_val = calculate_r_squared(
-        signal_values, thermometry_signal_model(echo_times, *popt)
+
+def _r_squared_or_nan(
+    echo_times: NDArray[np.floating],
+    signal_values: NDArray[np.floating],
+    params: NDArray[np.floating],
+) -> float:
+    """Return the R² of the model with ``params`` (NaN for NaN parameters)."""
+    return float(
+        calculate_r_squared(
+            signal_values, thermometry_signal_model(echo_times, *params)
+        )
     )
-    return popt, pcov, float(r_squared_val)
+
+
+def _df_in_band(df: float, band: tuple[float, float]) -> bool:
+    """Whether ``df`` lies in ``band``, allowing for rounding at the ends."""
+    tolerance = 1e-9 * max(abs(band[1]), 1.0)
+    return band[0] - tolerance <= df <= band[1] + tolerance
+
+
+def _alias_params_in_band(
+    params: NDArray[np.floating],
+    reference_time: float,
+    alias_period: float,
+    band: tuple[float, float],
+) -> list[float] | None:
+    """Return the parameters of the exact alias of a fit inside a band.
+
+    With echo times on a grid t0 + m / s (s the alias period), the beat
+    Δf' = k s + σ Δf (k an integer, σ = ±1) with phase
+    Δφ' = σ Δφ - 2π k s t0 gives the same magnitude at every echo (see the
+    module notes). Amplitudes and R2* values are unchanged.
+
+    Args:
+        params: Fitted parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
+        reference_time: An echo time on the grid (t0), in seconds.
+        alias_period: The alias period s (Hz).
+        band: ``(lower, upper)`` Δf band (Hz).
+
+    Returns:
+        The aliased parameters with Δf in the band, choosing the alias
+        nearest the fitted Δf and the phase wrapped into [-180, 180)
+        degrees, or ``None`` if no alias lies in the band.
+    """
+    df = float(params[4])
+    n_max = int(np.ceil((band[1] + df) / alias_period)) + 1
+    best: tuple[float, float] | None = None
+    for k in range(-n_max, n_max + 1):
+        for sign in (1.0, -1.0):
+            alias_df = k * alias_period + sign * df
+            if alias_df < 0 or (k == 0 and sign > 0):
+                continue
+            if not _df_in_band(alias_df, band):
+                continue
+            phase = sign * float(params[5]) - 360.0 * k * alias_period * reference_time
+            if best is None or abs(alias_df - df) < abs(best[0] - df):
+                best = (alias_df, phase)
+    if best is None:
+        return None
+    alias_df, phase = best
+    aliased = [float(value) for value in params]
+    aliased[4] = float(np.clip(alias_df, band[0], band[1]))
+    aliased[5] = float((phase + 180.0) % 360.0 - 180.0)
+    return aliased
 
 
 def _estimate_df_guess(
     echo_times: NDArray[np.floating],
     signal_values: NDArray[np.floating],
+    df_bounds: tuple[float, float] | None = None,
 ) -> float | None:
     """Estimate the beat frequency directly from the data.
 
@@ -520,9 +1012,17 @@ def _estimate_df_guess(
     non-linear fit out of the local minima (spaced roughly one over the
     echo-train span apart) that a fixed starting value can fall into.
 
+    The periodogram is searched from half a cycle over the echo train up to
+    the Nyquist frequency of the smallest echo spacing, restricted to
+    ``df_bounds``. If fewer than two of those search frequencies lie inside
+    ``df_bounds`` (a band beyond that Nyquist frequency), the band itself is
+    searched; on an echo-time grid the periodogram there repeats its values
+    below the fold, so its peak is the alias of the beat inside the band.
+
     Args:
         echo_times: Array of echo times in seconds.
         signal_values: Array of signal values at each echo time.
+        df_bounds: ``(lower, upper)`` band to search (Hz), or ``None``.
 
     Returns:
         Estimated frequency difference in Hz, or None when no usable
@@ -549,33 +1049,61 @@ def _estimate_df_guess(
     # Search from half a cycle over the echo train up to the Nyquist limit.
     frequency_min = 0.5 / span
     frequency_max = min(0.5 / float(np.min(spacings)), _DF_UPPER_BOUND)
-    if frequency_max <= frequency_min:
+    frequencies = (
+        np.linspace(frequency_min, frequency_max, 256)
+        if frequency_max > frequency_min
+        else np.empty(0)
+    )
+    if df_bounds is not None:
+        lower, upper = (float(value) for value in df_bounds)
+        # A relative tolerance keeps the grid's end point when the band ends
+        # at the same Nyquist frequency up to rounding.
+        inside = (frequencies >= lower * (1 - 1e-9)) & (
+            frequencies <= upper * (1 + 1e-9)
+        )
+        frequencies = frequencies[inside]
+        if frequencies.size < 2:
+            band_min = max(lower, frequency_min)
+            frequencies = (
+                np.linspace(band_min, upper, 256) if upper > band_min else np.empty(0)
+            )
+    if frequencies.size == 0:
         return None
-    frequencies = np.linspace(frequency_min, frequency_max, 256)
     power = lombscargle(echo_times, residual, 2 * np.pi * frequencies)
     return float(frequencies[int(np.argmax(power))])
+
+
+def _default_df_guess(df_bounds: tuple[float, float] | None) -> float:
+    """Return the fixed starting value, or the band centre if it is outside."""
+    if df_bounds is None or df_bounds[0] <= _DEFAULT_DF_GUESS <= df_bounds[1]:
+        return _DEFAULT_DF_GUESS
+    return 0.5 * (float(df_bounds[0]) + float(df_bounds[1]))
 
 
 def _df_start_values(
     echo_times: NDArray[np.floating],
     signal_values: NDArray[np.floating],
     df_init: DfInitMethod,
+    df_bounds: tuple[float, float] | None = None,
 ) -> list[float]:
     """Return the frequency-difference starting values for the chosen strategy.
 
     See :data:`DfInitMethod` for the meaning of each strategy. The fixed default
     is always used as a fallback when a Lomb-Scargle estimate cannot be made, so
-    the returned list is never empty.
+    the returned list is never empty. With ``df_bounds`` the Lomb-Scargle
+    search is restricted to the band, and the fixed default is replaced by the
+    band centre when it lies outside the band.
     """
+    default = _default_df_guess(df_bounds)
     guesses: list[float] = []
     if df_init in ("lombscargle", "multistart"):
-        estimate = _estimate_df_guess(echo_times, signal_values)
+        estimate = _estimate_df_guess(echo_times, signal_values, df_bounds)
         if estimate is not None:
             guesses.append(estimate)
     if df_init in ("fixed", "multistart"):
-        guesses.append(_DEFAULT_DF_GUESS)
+        guesses.append(default)
     if not guesses:  # lombscargle requested but no estimate was possible
-        guesses.append(_DEFAULT_DF_GUESS)
+        guesses.append(default)
     # Drop near-duplicate starts so multistart does not refit the same basin.
     unique: list[float] = []
     for guess in guesses:
@@ -588,6 +1116,7 @@ def _fit_thermometry(
     echo_times: NDArray[np.floating],
     signal_values: NDArray[np.floating],
     df_init: DfInitMethod = "multistart",
+    df_bounds: tuple[float, float] | None = None,
 ) -> tuple[NDArray[np.floating], NDArray[np.floating], float]:
     """Fit the signal model, seeding the frequency per the chosen strategy.
 
@@ -600,12 +1129,18 @@ def _fit_thermometry(
         echo_times: Array of echo times in seconds.
         signal_values: Array of signal values at each echo time.
         df_init: Frequency starting-value strategy (see :data:`DfInitMethod`).
+        df_bounds: ``(lower, upper)`` band for Δf (Hz), or ``None`` for
+            :func:`identifiable_df_band`.
 
     Returns:
         Tuple of (popt, pcov, r_squared) for the best fit.
     """
+    if df_bounds is None:
+        df_bounds = identifiable_df_band(echo_times)
     max_signal = float(np.max(signal_values))
-    df_guesses = _df_start_values(echo_times, signal_values, df_init)
+    df_guesses = _df_start_values(
+        echo_times, signal_values, df_init, df_bounds=df_bounds
+    )
 
     best: tuple[NDArray[np.floating], NDArray[np.floating], float] | None = None
     for df_guess in df_guesses:
@@ -618,7 +1153,7 @@ def _fit_thermometry(
             0.0,
         ]
         popt, pcov, r_squared_val = lsq_fit_thermometry_signal_model(
-            echo_times, signal_values, initial_guess
+            echo_times, signal_values, initial_guess, df_bounds=df_bounds
         )
         if best is None or (
             not np.isnan(r_squared_val)
@@ -634,6 +1169,7 @@ def _refit_from(
     signal_values: NDArray[np.floating],
     start: NDArray[np.floating],
     df_init: DfInitMethod,
+    df_bounds: tuple[float, float],
 ) -> tuple[NDArray[np.floating], NDArray[np.floating], float]:
     """Refit a bootstrap resample, starting from a reference fit.
 
@@ -647,16 +1183,20 @@ def _refit_from(
         signal_values: Resampled signal values.
         start: Reference fit parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
         df_init: Fallback frequency starting-value strategy.
+        df_bounds: ``(lower, upper)`` band for Δf (Hz), as in the reference fit.
 
     Returns:
         Tuple of (popt, pcov, r_squared) for the resample.
     """
     if not np.all(np.isfinite(start)):
-        return _fit_thermometry(echo_times, signal_values, df_init)
-    lower, upper = _fit_bounds(float(np.max(signal_values)))
+        return _fit_thermometry(echo_times, signal_values, df_init, df_bounds)
+    lower, upper = _fit_bounds(float(np.max(signal_values)), df_bounds)
     initial_guess = np.clip(start, lower, upper)
     return lsq_fit_thermometry_signal_model(
-        echo_times, signal_values, [float(value) for value in initial_guess]
+        echo_times,
+        signal_values,
+        [float(value) for value in initial_guess],
+        df_bounds=df_bounds,
     )
 
 
@@ -712,6 +1252,7 @@ def _residual_bootstrap(
     scheme: BootstrapScheme,
     rng: np.random.Generator,
     df_init: DfInitMethod,
+    df_bounds: tuple[float, float],
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Run a residual (or wild) bootstrap of the signal-model fit.
 
@@ -732,6 +1273,7 @@ def _residual_bootstrap(
         rng: Random number generator.
         df_init: Fallback frequency starting-value strategy for
             :func:`_refit_from`.
+        df_bounds: ``(lower, upper)`` band for Δf (Hz).
 
     Returns:
         Tuple of (fitted_params, r_squared): the fitted parameters of each
@@ -753,7 +1295,7 @@ def _residual_bootstrap(
         else:
             noise = adjusted * rng.choice(np.array([-1.0, 1.0]), size=n_points)
         popt, _, r_squared_value = _refit_from(
-            echo_times, fitted + noise, params, df_init
+            echo_times, fitted + noise, params, df_init, df_bounds
         )
         fitted_params[index] = popt
         r_squared[index] = r_squared_value
@@ -840,6 +1382,17 @@ class MultiEchoResult:
             threshold.
         bootstrap_temperatures: Bootstrap only: temperatures of the accepted
             resamples (°C).
+        alias_ambiguous: ``True`` when an alias of the fitted Δf fits the
+            data as well and cannot be excluded: it lies inside the fit's Δf
+            band, or the fitted Δf is within :data:`ALIAS_AMBIGUITY_SIGMAS`
+            standard uncertainties, or within 1 / (2 × echo-train span), of a
+            fold. See the module notes on aliasing.
+        alias_df: The competing alias of ``df`` (Hz): the nearest alias inside
+            the band if there is one, otherwise the mirror image of ``df``
+            about the nearest fold. ``None`` for irregular echo times (no
+            exact alias) or a failed fit.
+        alias_temperature: Temperature of ``alias_df`` (°C), or ``None``.
+        df_bounds: The ``(lower, upper)`` band (Hz) the Δf fit was bounded to.
     """
 
     temperature: float
@@ -851,6 +1404,31 @@ class MultiEchoResult:
     temperature_uncertainty_sd: float | None = None
     bootstrap_rejected_fraction: float | None = None
     bootstrap_temperatures: NDArray[np.floating] | None = None
+    alias_ambiguous: bool = False
+    alias_df: float | None = None
+    alias_temperature: float | None = None
+    df_bounds: tuple[float, float] | None = None
+
+
+def _alias_temperature(check: _AliasCheck, centre_frequency_mhz: float) -> float | None:
+    """Return the temperature of the alternative Δf of an alias check, if any."""
+    if check.alternative_df is None:
+        return None
+    return float(
+        calculate_temperature_from_df(
+            check.alternative_df, imaging_frequency_mhz=centre_frequency_mhz
+        )
+    )
+
+
+def _df_uncertainty_from_temperature(
+    temperature_uncertainty: float, centre_frequency_mhz: float
+) -> float:
+    """Convert a temperature uncertainty (°C) to a Δf uncertainty (Hz)."""
+    per_hz = calculate_temperature_uncertainty(
+        1.0, imaging_frequency_mhz=centre_frequency_mhz
+    )
+    return float(temperature_uncertainty) / per_hz
 
 
 def fit_multiecho_thermometry(
@@ -864,6 +1442,8 @@ def fit_multiecho_thermometry(
     *,
     imaging_frequency_mhz: float | None = None,
     bootstrap_scheme: BootstrapScheme = "residual",
+    plausible_temperature_range: tuple[float, float]
+    | None = DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
 ) -> MultiEchoResult:
     """Fit multi-echo signal to dual-resonance model for thermometry.
 
@@ -894,7 +1474,19 @@ def fit_multiecho_thermometry(
     the R² threshold does not reject.
 
     The bootstrap describes the noise around the single fit. It cannot detect
-    that the single fit itself is on an aliased branch of the beat.
+    that the single fit itself is on an aliased branch of the beat; the
+    plausible-range bound and the alias check do that.
+
+    Aliasing: on an echo-time grid, a beat and its aliases fit the magnitude
+    data exactly as well (see the module notes). The fit is therefore bounded
+    to the Δf band of ``plausible_temperature_range`` (by default 273-416 K),
+    or with ``None`` to the band the echo times can identify
+    (:func:`identifiable_df_band`). If an alias still cannot be excluded,
+    because it lies inside that band or because the fitted Δf is close to a
+    fold (within :data:`ALIAS_AMBIGUITY_SIGMAS` standard uncertainties, or
+    within half the echo train's frequency resolution), the result sets
+    ``alias_ambiguous`` and gives the alternative in ``alias_temperature``.
+    The noise test uses the reported uncertainty (covariance or bootstrap).
 
     Residual and wild bootstraps with the design held fixed follow [5]-[7]
     (module references); the leverage adjustment is the modified-residual
@@ -925,16 +1517,27 @@ def fit_multiecho_thermometry(
             gyromagnetic ratio or field strength is needed.
         bootstrap_scheme: ``"residual"`` (default) or ``"wild"``. See
             :data:`BootstrapScheme`.
+        plausible_temperature_range: ``(low, high)`` temperatures in °C that
+            the phantom can plausibly be at. The Δf fit is bounded to the
+            corresponding band through the calibration and the centre
+            frequency. Default :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE`
+            (273-416 K, the calibration's stated validity range); pass a
+            tighter range where the phantom temperature is better known, or
+            ``None`` to bound the fit to the identifiable band of the echo
+            times instead.
 
     Returns:
-        MultiEchoResult containing temperature, uncertainty, and fit parameters.
+        MultiEchoResult containing temperature, uncertainty, fit parameters
+        and the alias check.
 
     Raises:
         ValueError: If signal and echo_times have different lengths, if both
             or neither of ``magnetic_field_tesla`` and
             ``imaging_frequency_mhz`` are given, if ``method`` or
-            ``bootstrap_scheme`` is not recognised, or if ``n_bootstrap`` is
-            less than 2 for the bootstrap method.
+            ``bootstrap_scheme`` is not recognised, if ``n_bootstrap`` is
+            less than 2 for the bootstrap method, or if
+            ``plausible_temperature_range`` is not a finite (low, high) pair
+            with low < high between -273.15 °C and 193.35 °C.
 
     Example:
         ```python
@@ -1004,8 +1607,12 @@ def fit_multiecho_thermometry(
     centre_frequency_mhz = (
         _centre_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz) / 1e6
     )
+    df_bounds = _df_bounds(
+        echo_times, plausible_temperature_range, centre_frequency_mhz
+    )
+    sampling = _echo_sampling(echo_times)
 
-    popt, pcov, r_squared_val = _fit_thermometry(echo_times, signal, df_init)
+    popt, pcov, r_squared_val = _fit_thermometry(echo_times, signal, df_init, df_bounds)
     df = float(popt[4])
     temperature = float(
         calculate_temperature_from_df(df, imaging_frequency_mhz=centre_frequency_mhz)
@@ -1017,6 +1624,7 @@ def fit_multiecho_thermometry(
         temp_uncertainty = calculate_temperature_uncertainty(
             df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
         )
+        alias = _check_alias(df, df_uncertainty, df_bounds, sampling)
         return MultiEchoResult(
             temperature=temperature,
             temperature_uncertainty=temp_uncertainty,
@@ -1024,6 +1632,10 @@ def fit_multiecho_thermometry(
             r_squared=r_squared_val,
             fitted_params=popt,
             n_bootstrap=None,
+            alias_ambiguous=alias.ambiguous,
+            alias_df=alias.alternative_df,
+            alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
+            df_bounds=df_bounds,
         )
 
     rng = np.random.default_rng(seed=RANDOM_SEED)
@@ -1036,6 +1648,7 @@ def fit_multiecho_thermometry(
             bootstrap_scheme,
             rng,
             df_init,
+            df_bounds,
         )
     else:  # the single fit failed, so there is nothing to resample around
         bootstrap_params = np.full((n_bootstrap, popt.shape[0]), np.nan)
@@ -1049,6 +1662,12 @@ def fit_multiecho_thermometry(
     summary = _summarise_bootstrap(
         bootstrap_temperatures, bootstrap_r_squared, r_squared_threshold
     )
+    alias = _check_alias(
+        df,
+        _df_uncertainty_from_temperature(summary.robust_sd, centre_frequency_mhz),
+        df_bounds,
+        sampling,
+    )
 
     return MultiEchoResult(
         temperature=temperature,
@@ -1060,6 +1679,10 @@ def fit_multiecho_thermometry(
         temperature_uncertainty_sd=summary.sd,
         bootstrap_rejected_fraction=summary.rejected_fraction,
         bootstrap_temperatures=bootstrap_temperatures[summary.accepted],
+        alias_ambiguous=alias.ambiguous,
+        alias_df=alias.alternative_df,
+        alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
+        df_bounds=df_bounds,
     )
 
 
@@ -1107,6 +1730,14 @@ class RegionThermometryResult:
         bootstrap_rejected_fraction: ``regionwise_bootstrap`` only: fraction of
             bootstrap fits that failed or fell below the R² threshold; ``None``
             for the other methods.
+        alias_ambiguous: ``True`` when an alias of the region's beat cannot be
+            excluded (see :class:`MultiEchoResult` and the module notes). For
+            the region methods it is checked on the region-mean fit, with the
+            reported uncertainty; for ``voxelwise`` it is set if any voxel fit
+            or the region summary is ambiguous.
+        alias_temperature: Temperature (°C) of the competing alias of the
+            region temperature, or ``None`` for irregular echo times or a
+            failed fit.
     """
 
     region_id: int
@@ -1122,6 +1753,8 @@ class RegionThermometryResult:
     signal_values: NDArray[np.floating]
     temperature_uncertainty_sd: float | None = None
     bootstrap_rejected_fraction: float | None = None
+    alias_ambiguous: bool = False
+    alias_temperature: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the region results."""
@@ -1143,6 +1776,8 @@ class RegionThermometryResult:
             "r_squared": self.r_squared.tolist(),
             "temperature_uncertainty_sd": self.temperature_uncertainty_sd,
             "bootstrap_rejected_fraction": self.bootstrap_rejected_fraction,
+            "alias_ambiguous": self.alias_ambiguous,
+            "alias_temperature": self.alias_temperature,
         }
 
 
@@ -1157,6 +1792,8 @@ def fit_multiecho_thermometry_image(
     df_init: DfInitMethod = "multistart",
     *,
     imaging_frequency_mhz: float | None = None,
+    plausible_temperature_range: tuple[float, float]
+    | None = DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
 ) -> tuple[NDArray[np.floating], list[RegionThermometryResult]]:
     r"""Fit multi-echo thermometry over a segmented image volume.
 
@@ -1202,6 +1839,13 @@ def fit_multiecho_thermometry_image(
             ``"fixed"`` or ``"lombscargle"``. See :data:`DfInitMethod`.
         imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
             ``ImagingFrequency``). Recommended over ``magnetic_field_tesla``.
+        plausible_temperature_range: ``(low, high)`` in °C; every fit's Δf is
+            bounded to the corresponding band. Default
+            :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE` (273-416 K); ``None``
+            bounds it to :func:`identifiable_df_band` instead. See
+            :func:`fit_multiecho_thermometry` and the module notes on
+            aliasing; each region reports ``alias_ambiguous`` and
+            ``alias_temperature``.
 
     Returns:
         A tuple ``(temperature_map, results)`` where ``temperature_map`` is a 3D
@@ -1213,7 +1857,8 @@ def fit_multiecho_thermometry_image(
         ValueError: If the array dimensions or echo-time length are inconsistent,
             if ``method`` is not recognised, if both or neither of
             ``magnetic_field_tesla`` and ``imaging_frequency_mhz`` are given, or
-            if ``n_bootstrap`` is less than 2 for ``regionwise_bootstrap``.
+            if ``n_bootstrap`` is less than 2 for ``regionwise_bootstrap``, or
+            if ``plausible_temperature_range`` is invalid.
     """
     signal = np.asarray(signal, dtype=np.float64)
     segmentation = np.asarray(segmentation)
@@ -1249,6 +1894,10 @@ def fit_multiecho_thermometry_image(
     centre_frequency_mhz = (
         _centre_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz) / 1e6
     )
+    df_bounds = _df_bounds(
+        echo_times, plausible_temperature_range, centre_frequency_mhz
+    )
+    sampling = _echo_sampling(echo_times)
 
     n_echoes = signal.shape[-1]
     n_params = 6
@@ -1277,6 +1926,7 @@ def fit_multiecho_thermometry_image(
         region_uncertainty: float = float("nan")
         region_uncertainty_sd: float | None = None
         region_rejected_fraction: float | None = None
+        region_alias = _AliasCheck(False, None)
 
         if method == "regionwise":
             region_signal = np.array(
@@ -1286,10 +1936,11 @@ def fit_multiecho_thermometry_image(
                 ]
             )
             popt, pcov, r_squared_value = _fit_thermometry(
-                echo_times, region_signal, df_init
+                echo_times, region_signal, df_init, df_bounds
             )
             df = float(popt[4])
             df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
+            region_alias = _check_alias(df, df_uncertainty, df_bounds, sampling)
             region_temperature = float(
                 calculate_temperature_from_df(
                     df, imaging_frequency_mhz=centre_frequency_mhz
@@ -1307,14 +1958,18 @@ def fit_multiecho_thermometry_image(
             r_squared_list.append(r_squared_value)
 
         elif method == "voxelwise":
+            any_voxel_ambiguous = False
             for index in np.argwhere(region_mask):
                 i, j, k = (int(index[0]), int(index[1]), int(index[2]))
                 voxel_signal = signal[i, j, k, :]
                 popt, pcov, r_squared_value = _fit_thermometry(
-                    echo_times, voxel_signal, df_init
+                    echo_times, voxel_signal, df_init, df_bounds
                 )
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
+                any_voxel_ambiguous |= _check_alias(
+                    df, df_uncertainty, df_bounds, sampling
+                ).ambiguous
                 voxel_temperature = float(
                     calculate_temperature_from_df(
                         df, imaging_frequency_mhz=centre_frequency_mhz
@@ -1345,6 +2000,22 @@ def fit_multiecho_thermometry_image(
             region_uncertainty = (
                 float(np.sqrt(1.0 / weight_sum)) if weight_sum > 0 else float("nan")
             )
+            region_check = _check_alias(
+                float(
+                    calculate_df_from_temperature(
+                        region_temperature, imaging_frequency_mhz=centre_frequency_mhz
+                    )
+                ),
+                _df_uncertainty_from_temperature(
+                    region_uncertainty, centre_frequency_mhz
+                ),
+                df_bounds,
+                sampling,
+            )
+            region_alias = _AliasCheck(
+                region_check.ambiguous or any_voxel_ambiguous,
+                region_check.alternative_df,
+            )
 
         else:  # regionwise_bootstrap
             flat_signal = signal.reshape(-1, n_echoes)
@@ -1352,7 +2023,9 @@ def fit_multiecho_thermometry_image(
             # The reported temperature is the single fit of the region mean;
             # the voxel bootstrap only supplies its uncertainty.
             full_signal = np.mean(flat_signal[region_flat_indices], axis=0)
-            full_popt, _, _ = _fit_thermometry(echo_times, full_signal, df_init)
+            full_popt, _, _ = _fit_thermometry(
+                echo_times, full_signal, df_init, df_bounds
+            )
             region_temperature = float(
                 calculate_temperature_from_df(
                     full_popt[4], imaging_frequency_mhz=centre_frequency_mhz
@@ -1366,7 +2039,7 @@ def fit_multiecho_thermometry_image(
                 )
                 region_signal = np.mean(flat_signal[sampled_indices], axis=0)
                 popt, pcov, r_squared_value = _refit_from(
-                    echo_times, region_signal, full_popt, df_init
+                    echo_times, region_signal, full_popt, df_init, df_bounds
                 )
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
@@ -1394,6 +2067,14 @@ def fit_multiecho_thermometry_image(
             region_uncertainty = summary.robust_sd
             region_uncertainty_sd = summary.sd
             region_rejected_fraction = summary.rejected_fraction
+            region_alias = _check_alias(
+                float(full_popt[4]),
+                _df_uncertainty_from_temperature(
+                    summary.robust_sd, centre_frequency_mhz
+                ),
+                df_bounds,
+                sampling,
+            )
             temperature_map[region_mask] = region_temperature
 
         r_squared = np.array(r_squared_list)
@@ -1419,6 +2100,10 @@ def fit_multiecho_thermometry_image(
                 signal_values=np.array(signal_values_list),
                 temperature_uncertainty_sd=region_uncertainty_sd,
                 bootstrap_rejected_fraction=region_rejected_fraction,
+                alias_ambiguous=region_alias.ambiguous,
+                alias_temperature=_alias_temperature(
+                    region_alias, centre_frequency_mhz
+                ),
             )
         )
 

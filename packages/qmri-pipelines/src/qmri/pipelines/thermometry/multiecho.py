@@ -35,6 +35,7 @@ from qmri.io import (
 )
 from qmri.pipelines._common import strip_nifti_suffix
 from qmri.thermometry.multiecho import (
+    DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
     DfInitMethod,
     RegionAnalysisMethod,
     RegionThermometryResult,
@@ -129,6 +130,8 @@ def run_multiecho_thermometry(
     method: RegionAnalysisMethod = "regionwise",
     n_bootstrap: int = 100,
     df_init: DfInitMethod = "multistart",
+    plausible_temperature_range: tuple[float, float]
+    | None = DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
     magnetic_field_tesla: float | None = None,
     output_dir: str | Path | None = None,
     output_prefix: str | None = None,
@@ -152,6 +155,12 @@ def run_multiecho_thermometry(
         df_init: Frequency starting-value strategy — ``"multistart"`` (default),
             ``"fixed"`` or ``"lombscargle"``. See
             :data:`qmri.thermometry.DfInitMethod`.
+        plausible_temperature_range: ``(low, high)`` in °C that bounds the
+            beat-frequency fit (default 273-416 K, the calibration's stated
+            validity range), or ``None`` for the band the echo times can
+            identify. Each region in the report carries ``alias_ambiguous``
+            and ``alias_temperature``. See
+            :func:`qmri.thermometry.fit_multiecho_thermometry_image`.
         magnetic_field_tesla: Magnetic field strength in Tesla. If ``None``, it is
             read from the first JSON sidecar containing ``ImagingFrequency`` or
             ``MagneticFieldStrength``.
@@ -264,6 +273,7 @@ def run_multiecho_thermometry(
         method=method,
         n_bootstrap=n_bootstrap,
         df_init=df_init,
+        plausible_temperature_range=plausible_temperature_range,
     )
 
     temperature_image = NiftiImage(
