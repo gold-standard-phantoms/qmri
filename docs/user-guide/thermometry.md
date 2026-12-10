@@ -99,7 +99,7 @@ plt.show()
 
 ### Temperature-Frequency Conversion
 
-The calibration is specific to ethylene glycol:
+The calibration is specific to ethylene glycol. It is that of Ammann et al. [2], T(K) = 466.5 − 102.00 Δδ, where Δδ is the OH–CH₂ chemical-shift difference in ppm, given for 273–416 K (about 0–143 °C). qmri uses it in the form of Sprinkhuizen et al. [1] (their Eq. 2), T[°C] = 193.35 − 1.02 × 10⁸ · |Δf| / (γB₀), where γB₀ is the proton frequency in Hz:
 
 ```python
 from qmri.thermometry import multiecho
@@ -115,6 +115,22 @@ print(f"At {temperature}°C and {b0}T: Δf = {df:.1f} Hz")
 recovered_temp = multiecho.calculate_temperature_from_df(df, b0)
 print(f"Recovered temperature: {recovered_temp:.1f}°C")
 ```
+
+### Calibration Differences
+
+Other published ethylene glycol calibrations read 0.1–1.3 K higher than Ammann et al.'s at phantom temperatures:
+
+| Calibration | Measured over | Difference from Ammann at 10 / 20 / 25 °C |
+|---|---|---|
+| Van Geet 1968 [3] | 310–410 K | +0.15 / +0.11 / +0.09 K |
+| Neuman, quoted by Van Geet [3] | not stated | +0.97 / +0.92 / +0.89 K |
+| Raiford et al. 1979 [4]: a straight-line fit to their Table I | 303–372 K | +1.29 / +1.21 / +1.16 K |
+
+Ammann et al.'s is the only calibration with a stated range below 30 °C; Van Geet's and Raiford et al.'s are extrapolated to phantom temperatures, and Neuman's range is not given. Van Geet's and Neuman's relations are in Hz at 60 MHz, converted here to ppm. Raiford et al.'s own glycol equation was not available for this comparison. Their row is a least-squares straight line, T(K) = 466.2 − 101.10 Δδ, fitted to the glycol data of their Table I (220 MHz); the data scatter about it by 0.9 K RMS. They describe their results as entirely compatible with Van Geet's, so their own equation may lie closer to Ammann's than this fit does. The choice of calibration alone can therefore move an absolute temperature by about 1 K.
+
+![Difference of three published ethylene glycol calibrations from Ammann et al.'s, 0–60 °C: Van Geet 1968 reads 0.1–0.2 K higher below 30 °C, Neuman about 0.9–1.0 K and the Raiford Table I fit about 1.1–1.4 K. Solid segments lie inside each calibration's measured range; dashed segments are extrapolated or of unstated range. The 10–25 °C band is shaded.](img/thermometry-eg-calibrations.png)
+
+*Each calibration is evaluated at the chemical-shift difference that Ammann et al.'s relation gives for each temperature. Literature values only; regenerate with `uv run python scripts/thermometry_calibrations.py`.*
 
 ### MultiEchoResult Dataclass
 
@@ -258,14 +274,18 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. **Use sufficient echo times**: At least 20+ echoes spanning multiple beat periods
 2. **Check R² values**: Values > 0.95 indicate good fits
 3. **Verify field strength**: Ensure correct B0 value is used
-4. **Temperature range**: The ethylene glycol calibration is valid from ~10°C to ~60°C
+4. **Temperature range**: Ammann et al.'s calibration is given for 273–416 K (about 0–143 °C); other calibrations differ by up to about 1.3 K at phantom temperatures (see [Calibration Differences](#calibration-differences))
 5. **SNR requirements**: Higher SNR improves fitting accuracy
 
 ### References
 
 1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." MRM 64:239-248, 2010.
 
-2. Raiford, D.S., Fisk, C.L. and Becker, E.D. "Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers." Anal. Chem. 51(12):2050-2051, 1979.
+2. Ammann, C., Meier, P. and Merbach, A.E. "A simple multinuclear NMR thermometer." J. Magn. Reson. 46(2):319-321, 1982. doi:10.1016/0022-2364(82)90147-0
+
+3. Van Geet, A.L. "Calibration of the methanol and glycol nuclear magnetic resonance thermometers with a static thermistor probe." Anal. Chem. 40(14):2227-2229, 1968. doi:10.1021/ac50158a064
+
+4. Raiford, D.S., Fisk, C.L. and Becker, E.D. "Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers." Anal. Chem. 51(12):2050-2051, 1979. doi:10.1021/ac50048a040 (an earlier calibration)
 
 ---
 
