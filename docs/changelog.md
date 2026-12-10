@@ -5,6 +5,31 @@ All notable changes to qmri will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Thermometry bootstrap (behaviour change).** `fit_multiecho_thermometry(method="bootstrap")`
+  now reports the single best fit's temperature, Δf, R² and parameters, not the resample mean.
+  The uncertainty comes from a residual bootstrap at the measured echo times (or a wild bootstrap
+  with `bootstrap_scheme="wild"`), refitted from the single fit, and is 1.4826 × MAD of the
+  accepted resample temperatures. Echo resampling is removed. `regionwise_bootstrap` reports the
+  region-mean fit and a robust SD.
+- `temperature_uncertainty` is documented as the fit (statistical) component of the uncertainty
+  only, not the combined standard uncertainty of the temperature.
+- Fits with fewer than 6 echoes (7 for the bootstrap), non-finite echo times or a non-finite
+  signal now raise `ValueError` instead of returning a value or a SciPy error; in the image fit
+  a non-finite voxel gives NaN for that fit.
+
+### Added
+
+- `imaging_frequency_mhz` (DICOM `ImagingFrequency`) as an alternative to
+  `magnetic_field_tesla` in the thermometry conversions and fits.
+- Bootstrap result fields `temperature_uncertainty_sd`, `bootstrap_rejected_fraction`,
+  `bootstrap_temperatures` and `bootstrap_spread_flag`.
+- `scripts/thermometry_model_error.py`: the bootstrap uncertainty against the real spread under
+  model error.
+
 ## [0.1.0] - Unreleased
 
 Initial release of qmri, providing pure MRI signal models and fitting algorithms for quantitative MRI analysis.
