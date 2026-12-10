@@ -201,6 +201,11 @@ pinning the beat can fit an aliased frequency with an R² near 1.
 
 ### Aliasing Near the Nyquist Frequency
 
+<figure markdown="span">
+  ![The true beat and its alias pass through the same echo samples](img/thermometry-alias-pair.png)
+  <figcaption>With 32 echoes 2.16 ms apart, the true 215.4 Hz beat (15.0 °C) and its alias at 1/ΔTE − Δf = 247.5 Hz (−11.6 °C) pass through every echo (A), and they differ by at most 2e−15 at the 32 echoes (B), so the magnitude data alone cannot choose between them.</figcaption>
+</figure>
+
 !!! warning "Evenly spaced echoes cannot tell Δf from 1/ΔTE − Δf"
     With evenly spaced echoes, a beat at Δf and one at 1/ΔTE − Δf give the
     same magnitude samples (the free phase term absorbs the difference), so
@@ -246,6 +251,16 @@ if result.alias_ambiguous:
         f"{result.alias_temperature:.1f} °C"
     )
 ```
+
+<figure markdown="span">
+  ![Fitted temperatures of a 15 °C phantom from the former and the current fit](img/thermometry-alias-outcomes.png)
+  <figcaption>With Δf bounded only to 0–1000 Hz, the former fit returned the −11.6 °C alias in 10 of 300 noise realisations (a count that varies with the SciPy version and the machine) and in all 10 fits started on the alias, while the current fit returns 15 °C in every case.</figcaption>
+</figure>
+
+<figure markdown="span">
+  ![Temperatures at which alias_ambiguous is set for four echo-time schemes](img/thermometry-ambiguity-zone.png)
+  <figcaption>The flag is set from 0 to 7.75 °C on a single 2.16 ms train, whose 231.5 Hz Nyquist frequency falls at 1.7 °C, and from 0 to 55.5 °C on a 2.5 ms train, whose 200 Hz Nyquist frequency (27.8 °C) lies inside the default range so that the alias does too; the 1.8 ms train and the interleaved 2.16 ms pair are never flagged between 0 and 60 °C.</figcaption>
+</figure>
 
 ### Fit Quality Assessment
 

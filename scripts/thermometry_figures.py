@@ -642,9 +642,468 @@ def figure_b0_error(out_dir: Path) -> None:
     _save(fig, out_dir / "thermometry-b0-error.png")
 
 
+# --- Figure 3: the alias pair ------------------------------------------------------
+
+
+def _draw_key(
+    ax: Axes, x: float, y: float, entries: list[tuple[str, str, str]]
+) -> None:
+    """Draw a key of short marks beside ink text, in axes coordinates.
+
+    Args:
+        ax: The axes.
+        x: Left edge of the key (axes fraction).
+        y: Centre of the first entry (axes fraction).
+        entries: (kind, colour, text) per entry; kind is ``"line"``,
+            ``"filled"`` or ``"hollow"``.
+    """
+    for i, (kind, colour, text) in enumerate(entries):
+        row = y - i * 0.075
+        if kind == "line":
+            ax.plot(
+                [x, x + 0.035],
+                [row, row],
+                transform=ax.transAxes,
+                color=colour,
+                lw=2.0,
+                clip_on=False,
+            )
+        else:
+            ax.scatter(
+                [x + 0.0175],
+                [row],
+                transform=ax.transAxes,
+                s=34,
+                facecolors=colour if kind == "filled" else SURFACE,
+                edgecolors=SURFACE if kind == "filled" else colour,
+                linewidths=1.2,
+                clip_on=False,
+            )
+        ax.text(
+            x + 0.05,
+            row,
+            text,
+            transform=ax.transAxes,
+            va="center",
+            color=INK,
+            fontsize=9,
+        )
+
+
+def figure_alias_pair(out_dir: Path) -> None:
+    """Figure 3: the true beat and its alias give identical magnitude samples.
+
+    Args:
+        out_dir: Directory for the PNG.
+    """
+    params = true_params()
+    alias = mirror_alias(params, float(ECHO_TIMES[0]), 1.0 / ECHO_SPACING_S)
+    true_samples = multiecho.thermometry_signal_model(ECHO_TIMES, *params)
+    alias_samples = multiecho.thermometry_signal_model(ECHO_TIMES, *alias)
+    max_difference = float(np.max(np.abs(alias_samples - true_samples)))
+    true_temperature = temperature_of(float(params[4]))
+    alias_temperature = temperature_of(float(alias[4]))
+    print(
+        f"  true {params[4]:.1f} Hz = {true_temperature:.2f} °C; alias "
+        f"{alias[4]:.1f} Hz = {alias_temperature:.2f} °C; max |difference| at "
+        f"the echoes {max_difference:.1e}"
+    )
+
+    fig, (ax_a, ax_b) = plt.subplots(
+        2, 1, figsize=(8.6, 7.6), gridspec_kw={"height_ratios": [1.35, 1.0]}
+    )
+    fig.subplots_adjust(hspace=0.5)
+
+    # Panel A: the first echoes, both model curves and the samples.
+    zoom_ms = 24.0
+    t_zoom = np.linspace(0.0, zoom_ms * 1e-3, 2000)
+    ax_a.plot(
+        t_zoom * 1e3,
+        multiecho.thermometry_signal_model(t_zoom, *params),
+        color=BLUE,
+        zorder=3,
+    )
+    ax_a.plot(
+        t_zoom * 1e3,
+        multiecho.thermometry_signal_model(t_zoom, *alias),
+        color=ORANGE,
+        zorder=2,
+    )
+    echo_times_ms = ECHO_TIMES * 1e3
+    shown = echo_times_ms <= zoom_ms
+    ax_a.scatter(
+        ECHO_TIMES[shown] * 1e3,
+        true_samples[shown],
+        s=40,
+        color=INK,
+        edgecolors=SURFACE,
+        linewidths=1.5,
+        zorder=5,
+    )
+    ax_a.set_xlim(0, zoom_ms)
+    ax_a.set_ylim(0.3, 1.75)
+    ax_a.set_xlabel("Echo time (ms)")
+    ax_a.set_ylabel("Magnitude signal (a.u.)")
+    _panel_label(
+        ax_a, f"A  Both models through the first {int(shown.sum())} of 32 echoes"
+    )
+    _draw_key(
+        ax_a,
+        0.50,
+        0.92,
+        [
+            (
+                "line",
+                BLUE,
+                f"true beat {params[4]:.1f} Hz: {true_temperature:.1f} °C",
+            ),
+            (
+                "line",
+                ORANGE,
+                _minus(f"alias 1/ΔTE − Δf = {alias[4]:.1f} Hz: ")
+                + _minus(f"{alias_temperature:.1f} °C"),
+            ),
+            ("filled", INK, "echoes: the same value under both"),
+        ],
+    )
+
+    # Panel B: the difference between the curves over the whole train.
+    t_full = np.linspace(0.0, ECHO_TIMES[-1] + 1e-3, 6000)
+    difference = multiecho.thermometry_signal_model(
+        t_full, *alias
+    ) - multiecho.thermometry_signal_model(t_full, *params)
+    ax_b.axhline(0.0, color=AXIS, lw=0.8, zorder=1)
+    ax_b.plot(t_full * 1e3, difference, color=INK_SECONDARY, lw=1.0, zorder=2)
+    ax_b.scatter(
+        ECHO_TIMES * 1e3,
+        alias_samples - true_samples,
+        s=40,
+        color=INK,
+        edgecolors=SURFACE,
+        linewidths=1.5,
+        zorder=5,
+    )
+    ax_b.set_xlim(0, ECHO_TIMES[-1] * 1e3 + 1.0)
+    ax_b.set_xlabel("Echo time (ms)")
+    ax_b.set_ylabel("Alias − true beat (a.u.)")
+    _panel_label(ax_b, "B  Alias minus true beat over all 32 echoes")
+    ax_b.text(
+        0.99,
+        0.96,
+        f"largest difference at an echo: {max_difference:.0e}".replace("e-", "e−"),
+        transform=ax_b.transAxes,
+        ha="right",
+        va="top",
+        color=INK,
+        fontsize=9,
+    )
+
+    _save(fig, out_dir / "thermometry-alias-pair.png")
+
+
+# --- Figure 4: where the fits land, before and after -------------------------------
+
+N_SEEDS = 3
+N_PER_SEED = 100
+ALIAS_START_SEED = 1  # the seed of the explicit alias-start test
+N_ALIAS_START = 10
+
+
+def figure_alias_outcomes(main: types.ModuleType, out_dir: Path) -> None:
+    """Figure 4: fitted temperatures over noise realisations, former and current.
+
+    The former fit is ``_fit_thermometry(..., "multistart")`` from ``main`` at
+    :data:`MAIN_SHA` (Δf bounded to 0-1000 Hz); the current fit is
+    :func:`multiecho.fit_multiecho_thermometry` with its defaults. The second
+    group repeats the explicit construction of the regression test: each fit
+    starts on the alias.
+
+    Args:
+        main: The former module, from :func:`load_main_multiecho`.
+        out_dir: Directory for the PNG.
+    """
+    params = true_params()
+    clean = multiecho.thermometry_signal_model(ECHO_TIMES, *params)
+    b0 = CENTRE_FREQUENCY_MHZ * 1e6 / GAMMA_H
+    alias = mirror_alias(params, float(ECHO_TIMES[0]), 1.0 / ECHO_SPACING_S)
+    alias_temperature = temperature_of(float(alias[4]))
+
+    former, current = [], []
+    for seed in range(N_SEEDS):
+        rng = np.random.default_rng(seed)
+        for _ in range(N_PER_SEED):
+            signal = clean + rng.normal(0, NOISE_SD, clean.shape)
+            popt, _, _ = main._fit_thermometry(ECHO_TIMES, signal, "multistart")
+            former.append(float(main.calculate_temperature_from_df(popt[4], b0)))
+            current.append(
+                multiecho.fit_multiecho_thermometry(
+                    signal, ECHO_TIMES, imaging_frequency_mhz=CENTRE_FREQUENCY_MHZ
+                ).temperature
+            )
+
+    former_started, current_started = [], []
+    rng = np.random.default_rng(ALIAS_START_SEED)
+    for _ in range(N_ALIAS_START):
+        signal = clean + rng.normal(0, NOISE_SD, clean.shape)
+        popt, _, _ = main.lsq_fit_thermometry_signal_model(
+            ECHO_TIMES, signal, list(alias)
+        )
+        former_started.append(float(main.calculate_temperature_from_df(popt[4], b0)))
+        popt, _, _ = multiecho.lsq_fit_thermometry_signal_model(
+            ECHO_TIMES, signal, list(alias)
+        )
+        current_started.append(temperature_of(float(popt[4])))
+
+    columns = [
+        (0.0, np.array(former), ORANGE, "former"),
+        (1.0, np.array(current), BLUE, "current"),
+        (2.6, np.array(former_started), ORANGE, "former"),
+        (3.6, np.array(current_started), BLUE, "current"),
+    ]
+
+    def on_alias(values: NDArray[np.float64]) -> int:
+        return int(np.sum(np.abs(values - alias_temperature) < 1.0))
+
+    for x, values, _, label in columns:
+        off_truth = np.abs(values - TRUE_TEMPERATURE) >= 1.0
+        print(
+            f"  {label} (x={x}): n={values.size}, on the alias {on_alias(values)}, "
+            f"elsewhere {int(np.sum(off_truth)) - on_alias(values)}"
+        )
+
+    fig, ax = plt.subplots(figsize=(8.6, 5.2))
+    jitter = np.random.default_rng(0)
+    ax.hlines(TRUE_TEMPERATURE, -0.55, 4.2, color=INK, lw=1.0, zorder=2)
+    ax.hlines(alias_temperature, -0.55, 4.2, color=INK_SECONDARY, lw=1.0, zorder=2)
+    for x, values, colour, _ in columns:
+        ax.scatter(
+            x + jitter.uniform(-0.28, 0.28, values.size),
+            values,
+            s=22,
+            color=colour,
+            alpha=0.75,
+            edgecolors=SURFACE,
+            linewidths=0.6,
+            zorder=3,
+        )
+        count = on_alias(values)
+        at_truth = int(np.sum(np.abs(values - TRUE_TEMPERATURE) < 1.0))
+        ax.text(
+            x,
+            alias_temperature - 2.2,
+            f"{count} of {values.size}",
+            ha="center",
+            va="top",
+            color=INK,
+            fontsize=9,
+        )
+        ax.text(
+            x,
+            TRUE_TEMPERATURE + 2.2,
+            f"{at_truth} of {values.size}",
+            ha="center",
+            va="bottom",
+            color=INK,
+            fontsize=9,
+        )
+    ax.text(
+        4.35,
+        TRUE_TEMPERATURE,
+        f"true\n{TRUE_TEMPERATURE:.0f} °C",
+        va="center",
+        color=INK,
+        fontsize=9,
+    )
+    ax.text(
+        4.35,
+        alias_temperature,
+        _minus(f"alias\n{alias_temperature:.1f} °C"),
+        va="center",
+        color=INK,
+        fontsize=9,
+    )
+    ax.set_xticks(
+        [x for x, *_ in columns],
+        ["former", "current", "former", "current"],
+    )
+    ax.tick_params(axis="x", length=0, labelcolor=INK, labelsize=10)
+    for x_centre, text in (
+        (0.5, f"{N_SEEDS * N_PER_SEED} noise realisations,\nmultistart fit"),
+        (3.1, f"{N_ALIAS_START} noise realisations,\nfit started on the alias"),
+    ):
+        ax.text(
+            x_centre,
+            -0.1,
+            text,
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            va="top",
+            color=INK_SECONDARY,
+            fontsize=9,
+        )
+    ax.axvline(1.8, color=GRID, lw=0.8)
+    ax.grid(axis="x", visible=False)
+    ax.set_xlim(-0.55, 4.95)
+    ax.set_ylim(-20, 24)
+    ax.set_ylabel("Fitted temperature (°C)")
+    _panel_label(ax, "Fitted temperature of a 15 °C phantom, 2.16 ms spacing")
+
+    _save(fig, out_dir / "thermometry-alias-outcomes.png")
+
+
+# --- Figure 5: where the ambiguity flag is set -------------------------------------
+
+AMBIGUITY_TEMPERATURES = np.arange(0.0, 60.0 + 1e-9, 0.25)
+AMBIGUITY_SEED = 0
+
+
+def _single_train(spacing_s: float) -> NDArray[np.float64]:
+    """Return 32 echo times from 1.0 ms at a spacing (s)."""
+    return 1.0e-3 + spacing_s * np.arange(32)
+
+
+def _interleaved_pair(spacing_s: float) -> NDArray[np.float64]:
+    """Return two 16-echo trains from 1.0 ms, offset by half a spacing (s)."""
+    return np.sort(
+        np.concatenate(
+            [
+                1.0e-3 + spacing_s * np.arange(16),
+                1.0e-3 + spacing_s / 2 + spacing_s * np.arange(16),
+            ]
+        )
+    )
+
+
+def figure_ambiguity_zone(out_dir: Path) -> None:
+    """Figure 5: temperatures at which ``alias_ambiguous`` is set.
+
+    Each temperature gets a noisy signal (SD 0.01, the same seed throughout)
+    fitted by :func:`multiecho.fit_multiecho_thermometry` with its defaults.
+
+    Args:
+        out_dir: Directory for the PNG.
+    """
+    schemes = [
+        ("1.8 ms, one train", _single_train(1.8e-3)),
+        ("2.16 ms, one train", _single_train(2.16e-3)),
+        ("2.5 ms, one train", _single_train(2.5e-3)),
+        ("2.16 ms, two trains\ninterleaved", _interleaved_pair(2.16e-3)),
+    ]
+    low, high = multiecho.DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE
+    step = float(AMBIGUITY_TEMPERATURES[1] - AMBIGUITY_TEMPERATURES[0])
+
+    fig, ax = plt.subplots(figsize=(8.6, 4.6))
+    rows = np.arange(len(schemes))[::-1].astype(float)
+    for y, (name, echo_times) in zip(rows, schemes, strict=True):
+        flags = []
+        for temperature in AMBIGUITY_TEMPERATURES:
+            params = true_params(float(temperature))
+            signal = multiecho.thermometry_signal_model(
+                echo_times, *params
+            ) + np.random.default_rng(AMBIGUITY_SEED).normal(
+                0, NOISE_SD, echo_times.shape
+            )
+            result = multiecho.fit_multiecho_thermometry(
+                signal, echo_times, imaging_frequency_mhz=CENTRE_FREQUENCY_MHZ
+            )
+            flags.append(result.alias_ambiguous)
+        flagged = AMBIGUITY_TEMPERATURES[np.array(flags, dtype=bool)]
+        nyquist = multiecho.identifiable_df_band(echo_times)[1]
+        nyquist_temperature = temperature_of(nyquist)
+        ax.broken_barh(
+            [(t - step / 2, step) for t in flagged],
+            (y - 0.16, 0.32),
+            facecolors=BLUE,
+            edgecolors="none",
+            zorder=3,
+        )
+        ax.plot(
+            [AMBIGUITY_TEMPERATURES[0], AMBIGUITY_TEMPERATURES[-1]],
+            [y, y],
+            color=AXIS,
+            lw=0.8,
+            zorder=2,
+        )
+        if flagged.size:
+            summary = _minus(f"flagged {flagged.min():.2f}–{flagged.max():.2f} °C")
+        else:
+            summary = "never flagged"
+        where = f"Nyquist {nyquist:.1f} Hz, at {nyquist_temperature:.1f} °C"
+        ax.text(
+            61.0,
+            y + 0.1,
+            summary,
+            va="bottom",
+            color=INK,
+            fontsize=9,
+        )
+        ax.text(
+            61.0,
+            y - 0.1,
+            _minus(where),
+            va="top",
+            color=INK_SECONDARY,
+            fontsize=8.5,
+        )
+        if AMBIGUITY_TEMPERATURES[0] <= nyquist_temperature <= 60.0:
+            ax.plot(
+                [nyquist_temperature] * 2,
+                [y - 0.3, y + 0.3],
+                color=INK,
+                lw=1.2,
+                zorder=4,
+            )
+        print(
+            f"  {name.replace(chr(10), ' ')}: band 0-{nyquist:.1f} Hz "
+            f"(Nyquist at {nyquist_temperature:.2f} °C); "
+            + (
+                f"flagged {flagged.size} of {AMBIGUITY_TEMPERATURES.size}, "
+                f"{flagged.min():.2f}-{flagged.max():.2f} °C"
+                if flagged.size
+                else "never flagged"
+            )
+        )
+
+    # The default plausible range, which runs on beyond the axis.
+    y_range = rows[0] + 0.85
+    ax.plot([low, 60.0], [y_range, y_range], color=INK_SECONDARY, lw=2.0)
+    ax.plot([low, low], [y_range - 0.12, y_range + 0.12], color=INK_SECONDARY, lw=2.0)
+    ax.text(
+        61.0,
+        y_range,
+        _minus(f"default plausible range\n{low:.2f} to {high:.2f} °C (273–416 K) →"),
+        va="center",
+        color=INK,
+        fontsize=9,
+    )
+    ax.set_yticks(rows, [name for name, _ in schemes])
+    ax.tick_params(axis="y", length=0, labelcolor=INK, labelsize=9.5)
+    ax.grid(axis="y", visible=False)
+    ax.set_xlim(-2.0, 60.5)
+    ax.set_ylim(rows[-1] - 0.6, y_range + 0.45)
+    ax.spines["left"].set_visible(False)
+    ax.set_xlabel("Phantom temperature (°C), centre frequency 123.2 MHz")
+    _panel_label(ax, "Where alias_ambiguous is set: 32 echoes from 1.0 ms")
+    ax.text(
+        0.0,
+        -0.2,
+        "blue: alias_ambiguous is True;  black tick: the Nyquist frequency",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        color=INK_SECONDARY,
+        fontsize=8.5,
+    )
+
+    _save(fig, out_dir / "thermometry-ambiguity-zone.png")
+
+
 FIGURES: dict[str, Callable[[types.ModuleType, Path], None]] = {
     "bootstrap": figure_bootstrap,
     "b0-error": lambda _main, out: figure_b0_error(out),
+    "alias-pair": lambda _main, out: figure_alias_pair(out),
+    "alias-outcomes": figure_alias_outcomes,
+    "ambiguity-zone": lambda _main, out: figure_ambiguity_zone(out),
 }
 
 
