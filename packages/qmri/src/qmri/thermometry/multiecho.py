@@ -54,29 +54,48 @@ References:
            Absolute MR thermometry using time-domain analysis of multi-gradient-echo
            magnitude images. Magn. Reson. Med., 64: 239-248.
            https://doi.org/10.1002/mrm.22429
+           The method implemented here. Its Eq. 2 (p. 240) is the form of the
+           calibration used here, T[°C] = 193.35 - 1.02e8 * df / (gamma * B0),
+           for the hydroxyl-methylene frequency difference of ethylene glycol,
+           and it cites [2] for it.
 
-    .. [2] Raiford, D.S., Fisk, C.L. and Becker, E.D. (1979), Calibration of
-           methanol and ethylene glycol nuclear magnetic resonance thermometers.
-           Analytical Chemistry 51(12): 2050-2051.
-           https://doi.org/10.1021/ac50048a040
+    .. [2] Ammann, C., Meier, P. and Merbach, A.E. (1982), A simple multinuclear
+           NMR thermometer. J. Magn. Reson., 46: 319-321.
+           https://doi.org/10.1016/0022-2364(82)90147-0
+           The source of the calibration (p. 321): "T (K) (ethylene glycol) =
+           466.5 - 102.00 dd, between 273 and 416 K", with dd the chemical-shift
+           difference in ppm. Since 466.5 K = 193.35 °C and 102.00 per ppm is
+           1.02e8 per unit df / f0, the form in [1] is the same relation. It
+           reports a reproducibility of ±0.2 K for its thermometer (p. 319) and
+           agreement to within ±0.5 K with Van Geet's results (p. 321; its
+           ref. 5 is Van Geet 1970, not [4]), but no uncertainty for the
+           coefficients. It cites Raiford, Fisk and Becker,
+           Anal. Chem. 51: 2050-2051 (1979) only among earlier calibration
+           equations; that earlier calibration has not been checked here.
 
     .. [3] Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H.
            (2012), Use of ethylene glycol to evaluate gradient performance in
            gradient-intensive diffusion MR sequences. Magn. Reson. Med., 68:
            319-324. https://doi.org/10.1002/mrm.23201
-           States the calibration as T(K) = 466.5 - 102.00 * (dv / v0 * 1e6),
-           with v0 the 1H resonance frequency in the magnet (193.35 °C and 1.02e8
-           here), and attributes it to [4], not to [2].
+           States the same relation as T(K) = 466.5 - 102.00 * (dv / v0 * 1e6),
+           with v0 the 1H resonance frequency in the magnet, and attributes it
+           to [2]. Its samples were anhydrous ethylene glycol of at least 99.8 %
+           purity.
 
-    .. [4] Ammann, C., Meier, P. and Merbach, A.E. (1982), A simple multinuclear
-           NMR thermometer. J. Magn. Reson., 46: 319-321.
-           https://doi.org/10.1016/0022-2364(82)90147-0
-           Cited via [3]; not yet checked against the original, so which of [2]
-           and [4] is the primary source of these constants is still open.
+    .. [4] Van Geet, A.L. (1968), Calibration of the methanol and glycol nuclear
+           magnetic resonance thermometers with a static thermistor probe.
+           Analytical Chemistry 40(14): 2227-2229.
+           https://doi.org/10.1021/ac50158a064
+           An independent glycol calibration (p. 2228, Eq. 4): T = 466.0 -
+           1.694 |dv|, dv in Hz on a 60 MHz spectrometer, 310-410 K, fit error
+           0.3 K. Taking the spectrometer as 60 MHz, it lies within 0.3 K of [2]
+           over that range (our arithmetic, not a statement of either paper).
 
     .. [5] Fox, J. and Weisberg, S. (2018), Bootstrapping Regression Models in R.
            Appendix to An R Companion to Applied Regression, 3rd ed. Residual
-           (fixed-x) against case (random-x) resampling, and its caveat that
+           (fixed-x) against case (random-x) resampling; the centred,
+           leverage-adjusted residuals e / sqrt(1 - h) of its residual method
+           (after Davison and Hinkley 1997, Alg. 6.3); and its caveat that
            residual resampling assumes the model is right and the errors have
            constant variance.
 
@@ -87,13 +106,56 @@ References:
     .. [7] Cameron, A.C., Gelbach, J.B. and Miller, D.L. (2008), Bootstrap-based
            improvements for inference with clustered errors. Rev. Econ. Stat.,
            90(3): 414-427. https://doi.org/10.1162/rest.90.3.414
-           Residual and wild bootstraps (Rademacher weights) that hold the
-           regressors fixed.
+           The Rademacher weights (+1 or -1, each with probability 0.5) used by
+           ``bootstrap_scheme="wild"``.
 
-    The argument that resampling echoes breaks the sampling of the beat is ours
-    (see "Uncertainty" above), shown by the regression test rather than taken
-    from these sources. 1.4826 * MAD is the consistency constant for a normal
-    standard deviation (R ``stats::mad``).
+    .. [8] Freedman, D.A. (1981), Bootstrapping regression models. Ann. Stat.,
+           9(6): 1218-1228. https://doi.org/10.1214/aos/1176345638
+           In the regression model the design is fixed and the errors are
+           homoscedastic, and "it is appropriate to resample the centered
+           residuals" (p. 1220); without centring "the bootstrap will usually
+           fail". It treats linear least squares only.
+
+    .. [9] Wu, C.F.J. (1986), Jackknife, bootstrap and other resampling methods
+           in regression analysis. Ann. Stat., 14(4): 1261-1295.
+           https://doi.org/10.1214/aos/1176350142
+           Shows that the plain residual bootstrap is biased and inconsistent
+           for heteroscedastic errors (§2), and proposes (§7) resampling
+           y* = fitted + r t* / sqrt(1 - w), with w the leverage and t* of mean
+           0 and variance 1, which keeps each residual at its own observation
+           and is robust to heteroscedasticity. Linear models.
+
+    .. [10] Mammen, E. (1993), Bootstrap and wild bootstrap for high dimensional
+            linear models. Ann. Stat., 21(1): 255-285.
+            https://doi.org/10.1214/aos/1176349025
+            Names the "wild bootstrap" (p. 257) and proves its consistency for
+            linear models (Theorem 1, p. 259). Its two-point weights are not
+            the ones used here; see [7].
+
+    .. [11] Rousseeuw, P.J. and Croux, C. (1993), Alternatives to the median
+            absolute deviation. J. Am. Stat. Assoc., 88(424): 1273-1283.
+            https://doi.org/10.1080/01621459.1993.10476408
+            For the MAD to be consistent for the standard deviation of a
+            Gaussian, "we need to set b = 1.4826" (p. 1273).
+
+    Limits of the calibration: neither [2] nor [4] states the sample
+    composition (neat or diluted ethylene glycol, or its water content), and
+    [1] does not state the water content of its sample. Ethylene glycol is
+    hygroscopic ([3]), and we have no source for the effect of water content
+    on the relation, so the error for a phantom whose glycol has taken up
+    water is unknown.
+
+    How the bootstrap uses these sources: the residual scheme resamples
+    centred residuals with the echo times held fixed, as [8] does for linear
+    regression (see also [5] and [6]); applying it to this nonlinear fit, with
+    leverages from the Jacobian at the fit, is our extension. The residuals are
+    divided by sqrt(1 - h) as in [5] and [9]. The wild scheme is the
+    resampling of [9] §7, named the wild bootstrap in [10]; its Rademacher
+    weights are the choice of [7], not the two-point weights of [10], and they
+    meet the mean-0, variance-1 condition of [9]. The argument that resampling
+    echoes breaks the sampling of the beat is ours (see "Uncertainty" above),
+    shown by the regression test rather than taken from these sources.
+    1.4826 * MAD follows [11].
 """
 
 from dataclasses import dataclass
@@ -135,7 +197,8 @@ MAD_TO_SD: float = 1.4826
 """Factor that turns a median absolute deviation into a robust standard deviation.
 
 It is 1 / Φ⁻¹(0.75), so that 1.4826 × MAD equals the standard deviation for
-normally distributed values.
+normally distributed values (Rousseeuw and Croux 1993, p. 1273; reference [11]
+of the module).
 """
 
 _LEVERAGE_MAX: float = 0.99
@@ -289,8 +352,9 @@ def calculate_df_from_temperature(
     is specific to ethylene glycol and should not be used for other substances
     without recalibration.
 
-    The calibration constants follow [3]; see the module references for the
-    open question over their primary source ([2] or [4]).
+    The relation is that of Ammann et al. 1982 ([2] in the module
+    references), stated for 273-416 K, in the form given by Sprinkhuizen
+    et al. 2010 ([1]). See the module references for its limits.
 
     Args:
         temperature_celsius: Temperature in degrees Celsius.
@@ -344,8 +408,9 @@ def calculate_temperature_from_df(
     the nominal 3.0 T instead reads ethylene glycol warm (by about 6 °C on one
     UK Biobank data set; see the module notes). Pass ``ImagingFrequency``.
 
-    The calibration constants follow [3]; see the module references for the
-    open question over their primary source ([2] or [4]).
+    The relation is that of Ammann et al. 1982 ([2] in the module
+    references), stated for 273-416 K, in the form given by Sprinkhuizen
+    et al. 2010 ([1]). See the module references for its limits.
 
     Args:
         df: Frequency difference in Hz.
@@ -896,9 +961,11 @@ def fit_multiecho_thermometry(
     The bootstrap describes the noise around the single fit. It cannot detect
     that the single fit itself is on an aliased branch of the beat.
 
-    Residual and wild bootstraps with the design held fixed follow [5]-[7]
-    (module references); the leverage adjustment is the modified-residual
-    scheme described in [5].
+    Sources (module references): resampling centred residuals with the
+    design held fixed follows [8], which treats linear models (the extension
+    to this nonlinear fit is ours), with [5] and [6]; the sqrt(1 - h)
+    adjustment follows [5] and [9]; the wild scheme is that of [9] and [10],
+    with the Rademacher weights of [7]; 1.4826 follows [11].
 
     Args:
         signal: Multi-echo magnitude signal array. Shape should be (n_echoes,).

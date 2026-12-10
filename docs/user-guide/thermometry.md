@@ -99,7 +99,15 @@ plt.show()
 
 ### Temperature-Frequency Conversion
 
-The calibration is specific to ethylene glycol:
+The calibration is specific to ethylene glycol. It is the relation of Ammann et
+al. (reference 2), T(K) = 466.5 − 102.00·Δδ with Δδ the chemical-shift
+difference in ppm, stated for 273–416 K. qmri uses it in the form of
+Sprinkhuizen et al. (reference 1, Eq. 2), T[°C] = 193.35 − 1.02 × 10⁸ · Δf / f₀,
+which is the same relation in °C and Hz. Neither Ammann et al. nor the
+independent calibration of Van Geet (reference 4) states the sample
+composition or water content. Ethylene glycol is hygroscopic (reference 3),
+and we have no source for the effect of water content on the relation, so the
+error for a phantom whose glycol has taken up water is unknown.
 
 ```python
 from qmri.thermometry import multiecho
@@ -157,10 +165,19 @@ residual bootstrap for its uncertainty. Each resample keeps the measured echo
 times: it is the fitted signal plus resampled, leverage-adjusted residuals of
 the fit, and it is refitted from the single fit's parameters. The uncertainty is
 1.4826 × the median absolute deviation of the resample temperatures that pass the
-R² threshold, a standard deviation that is robust to outliers. The plain standard
+R² threshold, a standard deviation that is robust to outliers (1.4826 makes the
+MAD consistent for a normal standard deviation; reference 11). The plain standard
 deviation and the fraction of rejected resamples are also reported.
 `bootstrap_scheme="wild"` multiplies each echo's residual by a random sign
 instead, which tolerates noise whose spread changes along the echo train.
+
+Resampling centred residuals with the design held fixed is Freedman's
+bootstrap for the regression model (reference 8; see also 5 and 6). Freedman
+treats linear models; applying it to this nonlinear fit is our extension. The
+leverage adjustment, dividing each residual by √(1 − h), follows references 5
+and 9. The wild scheme is Wu's resampling (reference 9, §7), later named the
+wild bootstrap by Mammen (reference 10); its Rademacher (±1) weights follow
+Cameron et al. (reference 7), not Mammen's two-point weights.
 
 The echoes themselves are not resampled. The beat often sits close to the
 Nyquist frequency of the echo train (about 216 Hz at a Siemens 3 T, against
@@ -304,15 +321,22 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. **Use sufficient echo times**: At least 20+ echoes spanning multiple beat periods
 2. **Check R² values**: Values > 0.95 indicate good fits
 3. **Verify field strength**: Ensure correct B0 value is used
-4. **Temperature range**: The ethylene glycol calibration is valid from ~10°C to ~60°C
+4. **Temperature range**: Ammann et al. (reference 2) give the ethylene glycol calibration for 273–416 K (about 0 to 143 °C)
 5. **SNR requirements**: Higher SNR improves fitting accuracy
 
 ### References
 
-1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." MRM 64:239-248, 2010.
-
-2. Raiford, D.S., Fisk, C.L. and Becker, E.D. "Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers." Anal. Chem. 51(12):2050-2051, 1979.
-3. Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H. "Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences." Magn. Reson. Med. 68:319-324, 2012. It gives the calibration used here, T(K) = 466.5 − 102.00·Δδ (ppm), and attributes it to Ammann, Meier and Merbach, J. Magn. Reson. 46:319-321, 1982, not to reference 2. Which is the primary source is still being checked.
+1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." Magn. Reson. Med. 64:239-248, 2010. [doi:10.1002/mrm.22429](https://doi.org/10.1002/mrm.22429). The method implemented here; its Eq. 2 is the °C/Hz form of the calibration, citing reference 2.
+2. Ammann, C., Meier, P. and Merbach, A.E. "A simple multinuclear NMR thermometer." J. Magn. Reson. 46:319-321, 1982. [doi:10.1016/0022-2364(82)90147-0](https://doi.org/10.1016/0022-2364%2882%2990147-0). The source of the calibration, T(K) = 466.5 − 102.00·Δδ (ppm), between 273 and 416 K. It gives no uncertainty for the coefficients and no sample composition. It cites Raiford, Fisk and Becker (Anal. Chem. 51:2050-2051, 1979) only among earlier calibrations, which have not been checked here.
+3. Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H. "Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences." Magn. Reson. Med. 68:319-324, 2012. [doi:10.1002/mrm.23201](https://doi.org/10.1002/mrm.23201). States the same relation, with the 1H frequency in the magnet as the reference, and attributes it to reference 2.
+4. Van Geet, A.L. "Calibration of the methanol and glycol nuclear magnetic resonance thermometers with a static thermistor probe." Anal. Chem. 40(14):2227-2229, 1968. [doi:10.1021/ac50158a064](https://doi.org/10.1021/ac50158a064). An independent glycol calibration, T = 466.0 − 1.694·|Δν| (Δν in Hz on a 60 MHz spectrometer), 310–410 K.
+5. Fox, J. and Weisberg, S. "Bootstrapping Regression Models in R." Appendix to An R Companion to Applied Regression, 3rd ed., 2018. Residual against case resampling, and leverage-adjusted residuals.
+6. Shalizi, C.R. "The Bootstrap." Lecture notes, 36-402 Advanced Data Analysis, Carnegie Mellon University, 2011.
+7. Cameron, A.C., Gelbach, J.B. and Miller, D.L. "Bootstrap-based improvements for inference with clustered errors." Rev. Econ. Stat. 90(3):414-427, 2008. [doi:10.1162/rest.90.3.414](https://doi.org/10.1162/rest.90.3.414). Rademacher weights for the wild bootstrap.
+8. Freedman, D.A. "Bootstrapping regression models." Ann. Stat. 9(6):1218-1228, 1981. [doi:10.1214/aos/1176345638](https://doi.org/10.1214/aos/1176345638). Resampling centred residuals in the fixed-design, homoscedastic regression model (linear models).
+9. Wu, C.F.J. "Jackknife, bootstrap and other resampling methods in regression analysis." Ann. Stat. 14(4):1261-1295, 1986. [doi:10.1214/aos/1176350142](https://doi.org/10.1214/aos/1176350142). Resampling r·t*/√(1 − w), robust to heteroscedastic errors (§7).
+10. Mammen, E. "Bootstrap and wild bootstrap for high dimensional linear models." Ann. Stat. 21(1):255-285, 1993. [doi:10.1214/aos/1176349025](https://doi.org/10.1214/aos/1176349025). Names the wild bootstrap and proves its consistency for linear models.
+11. Rousseeuw, P.J. and Croux, C. "Alternatives to the median absolute deviation." J. Am. Stat. Assoc. 88(424):1273-1283, 1993. [doi:10.1080/01621459.1993.10476408](https://doi.org/10.1080/01621459.1993.10476408). The constant 1.4826.
 
 ---
 
