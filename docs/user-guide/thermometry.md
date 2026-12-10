@@ -243,6 +243,16 @@ only for extreme draws.
     a small uncertainty around the wrong temperature. A small "±" is not
     evidence that the branch is right.
 
+    This happens on the simulated signal above. For the noise draw with seed
+    102 (otherwise as in the figure), observed with NumPy 2.4.1 and SciPy
+    1.17.0, the single fit lands on the alias: the bootstrap reports
+    −11.66 °C with a robust SD of 0.099 °C (plain SD 0.104 °C, R² 0.998),
+    26.7 °C from the truth. With SciPy 1.18.1 the same draw fits 15.07 °C;
+    which draws land on the alias depends on the SciPy version and the
+    machine. Only bounding the fit to a plausible temperature range excludes
+    this alias, and this version does not bound it (see the warning on evenly
+    spaced echoes below).
+
 !!! note "Why residuals and not cases, and what that costs"
     Fox and Weisberg (reference 5, §3.4) caution: "if the model is incorrectly
     specified — for example, if there is unmodeled nonlinearity, non-constant
