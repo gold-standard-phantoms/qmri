@@ -1252,18 +1252,6 @@ def _near_nyquist_signal(
     return clean + np.random.default_rng(seed).normal(0, noise_sd, clean.shape)
 
 
-def _former_temperature(echo_times: np.ndarray, signal: np.ndarray) -> float:
-    """Temperature from the fit as it was before the band constraint."""
-    popt, _, _ = multiecho._fit_thermometry(
-        echo_times, signal, "multistart", FORMER_DF_BOUNDS
-    )
-    return float(
-        multiecho.calculate_temperature_from_df(
-            popt[4], imaging_frequency_mhz=SIEMENS_3T_MHZ
-        )
-    )
-
-
 class TestIdentifiableBand:
     """Tests for the band of beat frequencies the echo times can identify."""
 
@@ -1345,20 +1333,61 @@ class TestAliasConstraint:
         """Regression: 15 °C near Nyquist no longer reads as -11.6 °C.
 
         At 123.2 MHz the 15 °C beat is 215.4 Hz; with 2.16 ms spacing its alias
-        1/ΔTE - Δf = 247.6 Hz (-11.6 °C) fits equally well. With seed 1, two of
-        these ten noise realisations landed on the alias before the fix.
+        1/ΔTE - Δf = 247.6 Hz (-11.6 °C) fits equally well. Within the former
+        Δf bounds of 0-1000 Hz both are optima with the same R², so which one a
+        fit returned depended on the optimiser's path from its start, which
+        varies with the noise, the SciPy version and the machine. The test
+        therefore starts a fit on the alias explicitly to show that the former
+        bounds admit it, and checks that the fit as it is now never returns it.
         """
         rng = np.random.default_rng(1)
-        clean = multiecho.thermometry_signal_model(
-            NEAR_NYQUIST_ECHO_TIMES, *_near_nyquist_params()
-        )
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
         signals = [clean + rng.normal(0, NOISE_SD, clean.shape) for _ in range(10)]
+        alias_start = multiecho._alias_params_in_band(
+            params,
+            float(NEAR_NYQUIST_ECHO_TIMES[0]),
+            NEAR_NYQUIST_ALIAS_PERIOD,
+            (0.5 * NEAR_NYQUIST_ALIAS_PERIOD, FORMER_DF_BOUNDS[1]),
+        )
+        assert alias_start is not None
 
-        former = [_former_temperature(NEAR_NYQUIST_ECHO_TIMES, s) for s in signals]
-        assert sum(abs(t - NEAR_NYQUIST_TEMPERATURE) > 20 for t in former) >= 2
+        def temperature_of(df: float) -> float:
+            return float(
+                multiecho.calculate_temperature_from_df(
+                    df, imaging_frequency_mhz=SIEMENS_3T_MHZ
+                )
+            )
 
-        for temperature_range in (multiecho.DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE, None):
-            for signal in signals:
+        for signal in signals:
+            # The former bounds admit the alias: an optimum as good as the truth.
+            on_alias, _, alias_r2 = multiecho.lsq_fit_thermometry_signal_model(
+                NEAR_NYQUIST_ECHO_TIMES,
+                signal,
+                alias_start,
+                df_bounds=FORMER_DF_BOUNDS,
+            )
+            in_band, _, in_band_r2 = multiecho.lsq_fit_thermometry_signal_model(
+                NEAR_NYQUIST_ECHO_TIMES,
+                signal,
+                list(params),
+                df_bounds=FORMER_DF_BOUNDS,
+            )
+            assert_allclose(temperature_of(on_alias[4]), -11.6, atol=0.5)
+            assert_allclose(temperature_of(in_band[4]), 15.0, atol=0.5)
+            assert_allclose(alias_r2, in_band_r2, atol=1e-8)
+            assert alias_r2 >= multiecho.R_SQUARED_THRESHOLD
+
+            # Started on the alias, the fit with the default band returns the beat.
+            moved, _, _ = multiecho.lsq_fit_thermometry_signal_model(
+                NEAR_NYQUIST_ECHO_TIMES, signal, alias_start
+            )
+            assert_allclose(moved[4], in_band[4], atol=1e-3)
+
+            for temperature_range in (
+                multiecho.DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
+                None,
+            ):
                 result = multiecho.fit_multiecho_thermometry(
                     signal,
                     NEAR_NYQUIST_ECHO_TIMES,
@@ -1372,11 +1401,26 @@ class TestAliasConstraint:
 
     @pytest.mark.parametrize("temperature", [10.0, 15.0, 25.0, 40.0, 60.0])
     def test_in_band_fits_are_unchanged(self, temperature: float) -> None:
-        """A beat well below Nyquist gives the same estimate as before."""
+        """A fit that already lay in the band gives the same estimate as before.
+
+        The former fit (Δf bounds 0-1000 Hz) can still land on an alias above
+        the band, depending on the noise and the optimiser's path; with seed 2
+        at 40 °C it read -36.6 °C (277.8 Hz) on some machines. Those fits are
+        meant to change: the new fit must be the in-band alias of the former
+        one. Every other fit must be unchanged.
+        """
+        unchanged = 0
         for seed in range(3):
             for echo_times in (NEAR_NYQUIST_ECHO_TIMES, np.linspace(0.001, 0.024, 24)):
                 signal = _near_nyquist_signal(temperature, NOISE_SD, seed, echo_times)
-                former = _former_temperature(echo_times, signal)
+                former, _, _ = multiecho._fit_thermometry(
+                    echo_times, signal, "multistart", FORMER_DF_BOUNDS
+                )
+                former_temperature = float(
+                    multiecho.calculate_temperature_from_df(
+                        former[4], imaging_frequency_mhz=SIEMENS_3T_MHZ
+                    )
+                )
                 for temperature_range in (
                     multiecho.DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
                     None,
@@ -1387,7 +1431,29 @@ class TestAliasConstraint:
                         imaging_frequency_mhz=SIEMENS_3T_MHZ,
                         plausible_temperature_range=temperature_range,
                     )
-                    assert_allclose(result.temperature, former, atol=1e-3)
+                    assert result.df_bounds is not None
+                    if multiecho._df_in_band(float(former[4]), result.df_bounds):
+                        assert_allclose(
+                            result.temperature, former_temperature, atol=1e-3
+                        )
+                        unchanged += 1
+                        continue
+                    # The former fit was an alias outside the band: the new
+                    # fit is its alias inside the band, near the truth.
+                    alias_period = multiecho._alias_period_hz(echo_times)
+                    assert alias_period is not None
+                    in_band = multiecho._alias_params_in_band(
+                        former,
+                        float(echo_times[0]),
+                        alias_period,
+                        result.df_bounds,
+                    )
+                    assert in_band is not None
+                    assert_allclose(result.df, in_band[4], atol=1e-3)
+                    assert abs(result.temperature - temperature) < 0.5
+        # Six signals, two ranges each: at least half must have been in band
+        # before, so that the comparison is not vacuous.
+        assert unchanged >= 6
 
     def test_default_range_is_the_calibration_validity_range(self) -> None:
         """273-416 K, converted to a Δf band through the centre frequency."""
