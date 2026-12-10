@@ -2032,8 +2032,11 @@ def fit_multiecho_thermometry(
     reported uncertainty is the noise within whichever branch of the beat the
     single fit chose. It cannot detect that the single fit itself is on an
     aliased branch: a fit on the alias gets a tight uncertainty around the
-    wrong temperature. The plausible-range bound and the alias check below
-    do that.
+    wrong temperature. On the user guide's simulated signal with noise seed
+    102 (NumPy 2.4.1, SciPy 1.17.0) the unbounded fit reads -11.66 °C with a
+    robust SD of 0.099 °C, 26.7 °C from the truth; with SciPy 1.18.1 it reads
+    15.07 °C. The plausible-range bound and the alias check below handle
+    this: with the default range the same draw reads 15.07 °C.
 
     The reported uncertainty is the fit (statistical) component only: see
     "What ``temperature_uncertainty`` covers" in the module notes for what it
