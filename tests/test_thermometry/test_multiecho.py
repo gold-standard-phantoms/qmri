@@ -824,3 +824,290 @@ class TestFitMultiEchoThermometryImage:
                 b0,
                 method="nonsense",  # type: ignore[arg-type]
             )
+
+
+# A single echo train: 32 echoes at 2.16 ms put the Nyquist frequency (231 Hz)
+# just above the 215 Hz beat of ethylene glycol at 15 °C and 123.2 MHz.
+SINGLE_TRAIN_B0 = 123.2e6 / GAMMA_H
+SINGLE_TRAIN_SPACING = 2.16e-3
+SINGLE_TRAIN_ECHO_TIMES = 1.0e-3 + SINGLE_TRAIN_SPACING * np.arange(32)
+SINGLE_TRAIN_TEMPERATURE = 15.0
+NOISE_SD = 0.01  # against a peak amplitude A1 + A2 = 1.5
+
+
+def _single_train_params() -> np.ndarray:
+    """Return the true model parameters for the single-train case."""
+    df = multiecho.calculate_df_from_temperature(
+        SINGLE_TRAIN_TEMPERATURE, SINGLE_TRAIN_B0
+    )
+    return np.array([1.0, 0.5, 20.0, 25.0, float(df), 30.0])
+
+
+def _single_train_signal(seed: int) -> np.ndarray:
+    """Return the noisy single-train signal for a fixed noise seed."""
+    clean = multiecho.thermometry_signal_model(
+        SINGLE_TRAIN_ECHO_TIMES, *_single_train_params()
+    )
+    return clean + np.random.default_rng(seed).normal(0, NOISE_SD, clean.shape)
+
+
+def _empirical_temperature_sd(n_realisations: int = 200, seed: int = 7) -> float:
+    """Return the SD of the fitted temperature over independent noise draws.
+
+    Each draw is fitted from the true parameters, so the spread measures the
+    noise and not which frequency branch a fit happens to land on.
+    """
+    params = _single_train_params()
+    clean = multiecho.thermometry_signal_model(SINGLE_TRAIN_ECHO_TIMES, *params)
+    rng = np.random.default_rng(seed)
+    temperatures = []
+    for _ in range(n_realisations):
+        noisy = clean + rng.normal(0, NOISE_SD, clean.shape)
+        popt, _, _ = multiecho.lsq_fit_thermometry_signal_model(
+            SINGLE_TRAIN_ECHO_TIMES, noisy, list(params)
+        )
+        temperatures.append(
+            float(multiecho.calculate_temperature_from_df(popt[4], SINGLE_TRAIN_B0))
+        )
+    return float(np.std(temperatures, ddof=1))
+
+
+def _mirror_alias(
+    params: np.ndarray, first_echo_time: float, sampling_rate: float
+) -> np.ndarray:
+    """Return the alias of a signal at Δf' = s - Δf on the grid t0 + m / s.
+
+    With Δφ' = -Δφ - 360° s t0, cos(2π Δf' t + Δφ') equals cos(2π Δf t + Δφ) at
+    every echo time on that grid, so both give the same magnitude there.
+    """
+    alias = np.array(params, dtype=np.float64)
+    alias[4] = sampling_rate - params[4]
+    phase = -params[5] - 360.0 * sampling_rate * first_echo_time
+    alias[5] = (phase + 180.0) % 360.0 - 180.0
+    return alias
+
+
+class TestRobustSd:
+    """Tests for the 1.4826 × MAD robust standard deviation."""
+
+    def test_known_values(self) -> None:
+        """The MAD of [1, 2, 3, 4, 100] is 1, so the robust SD is 1.4826."""
+        values = np.array([1.0, 2.0, 3.0, 4.0, 100.0])
+        assert_allclose(multiecho._robust_sd(values), 1.4826)
+
+    def test_consistent_for_gaussian_sd(self) -> None:
+        """On Gaussian data the robust SD estimates the standard deviation."""
+        values = np.random.default_rng(3).normal(5.0, 2.0, 100_000)
+        assert_allclose(multiecho._robust_sd(values), 2.0, rtol=0.02)
+
+    def test_empty_is_nan(self) -> None:
+        """No values give NaN."""
+        assert np.isnan(multiecho._robust_sd(np.array([])))
+
+
+class TestBootstrapStatistic:
+    """The bootstrap reports the single fit with a robust spread."""
+
+    def test_value_is_the_single_fit(self) -> None:
+        """Temperature, Δf, R² and parameters all come from the single fit."""
+        signal = _single_train_signal(101)
+        single = multiecho.fit_multiecho_thermometry(
+            signal, SINGLE_TRAIN_ECHO_TIMES, SINGLE_TRAIN_B0, method="single"
+        )
+        bootstrap = multiecho.fit_multiecho_thermometry(
+            signal,
+            SINGLE_TRAIN_ECHO_TIMES,
+            SINGLE_TRAIN_B0,
+            method="bootstrap",
+            n_bootstrap=20,
+        )
+        assert bootstrap.temperature == single.temperature
+        assert bootstrap.df == single.df
+        assert bootstrap.r_squared == single.r_squared
+        assert_allclose(bootstrap.fitted_params, single.fitted_params, rtol=0)
+        assert bootstrap.n_bootstrap == 20
+        assert bootstrap.temperature_plain_sd is not None
+        assert single.temperature_plain_sd is None
+
+    def test_aliased_resamples_inflate_only_the_plain_sd(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A few aliased resamples inflate the plain SD but not the robust SD.
+
+        A resample can drop the echoes that pin the beat. The extreme draw,
+        every even echo twice and no odd echo, is a valid resample on a 4.32 ms
+        grid, on which the beat has an exact alias at 1/(2 ΔTE) - Δf = 16.1 Hz
+        (about 180 °C). A fit to that resample started at the alias stays there
+        and passes the R² filter. Whether a resample refitted from scratch lands
+        there depends on the optimiser's path, so the test injects that fit for
+        three of the 100 resamples instead of sampling for it.
+        """
+        params = _single_train_params()
+        signal = _single_train_signal(101)
+
+        indices = np.repeat(np.arange(0, SINGLE_TRAIN_ECHO_TIMES.size, 2), 2)
+        times, values = SINGLE_TRAIN_ECHO_TIMES[indices], signal[indices]
+        alias_start = _mirror_alias(params, float(times[0]), 0.5 / SINGLE_TRAIN_SPACING)
+        # On the even echoes the alias reproduces the true signal exactly.
+        assert_allclose(
+            multiecho.thermometry_signal_model(times, *alias_start),
+            multiecho.thermometry_signal_model(times, *params),
+            atol=1e-12,
+        )
+        alias_fit = multiecho.lsq_fit_thermometry_signal_model(
+            times, values, list(alias_start)
+        )
+        alias_temperature = float(
+            multiecho.calculate_temperature_from_df(alias_fit[0][4], SINGLE_TRAIN_B0)
+        )
+        assert abs(alias_temperature - SINGLE_TRAIN_TEMPERATURE) > 100.0
+        assert alias_fit[2] >= multiecho.R_SQUARED_THRESHOLD
+
+        real_fit = multiecho._fit_thermometry
+        n_echoes = SINGLE_TRAIN_ECHO_TIMES.size
+        injected: list[int] = []
+
+        def fit_with_aliases(
+            echo_times: np.ndarray,
+            signal_values: np.ndarray,
+            df_init: multiecho.DfInitMethod = "multistart",
+        ) -> tuple[np.ndarray, np.ndarray, float]:
+            is_resample = np.unique(echo_times).size < n_echoes
+            if is_resample and len(injected) < 3:
+                injected.append(1)
+                return alias_fit
+            return real_fit(echo_times, signal_values, df_init)
+
+        monkeypatch.setattr(multiecho, "_fit_thermometry", fit_with_aliases)
+        result = multiecho.fit_multiecho_thermometry(
+            signal,
+            SINGLE_TRAIN_ECHO_TIMES,
+            SINGLE_TRAIN_B0,
+            method="bootstrap",
+            n_bootstrap=100,
+        )
+        monkeypatch.undo()
+        single = multiecho.fit_multiecho_thermometry(
+            signal, SINGLE_TRAIN_ECHO_TIMES, SINGLE_TRAIN_B0, method="single"
+        )
+
+        empirical_sd = _empirical_temperature_sd()
+        assert len(injected) == 3
+        # The value is untouched by the aliases.
+        assert result.temperature == single.temperature
+        # The plain SD explodes; the robust SD stays near the noise SD.
+        assert result.temperature_plain_sd is not None
+        assert result.temperature_plain_sd > 10 * empirical_sd
+        assert 0.5 * empirical_sd < result.temperature_uncertainty < 2 * empirical_sd
+
+    def test_robust_and_plain_sd_agree_on_well_behaved_data(self) -> None:
+        """With no aliased resample the robust and plain SDs agree.
+
+        At 1.5 T, 32 echoes at 2 ms put the Nyquist frequency (250 Hz) well
+        above the 105 Hz beat at 25 °C. No resample left the fit's branch in
+        1000 trials on this case, so both spreads describe the same noise.
+        """
+        b0 = 1.5
+        temperature = 25.0
+        echo_times = 1.0e-3 + 2.0e-3 * np.arange(32)
+        df = multiecho.calculate_df_from_temperature(temperature, b0)
+        params = [1.0, 0.5, 20.0, 25.0, float(df), 30.0]
+        clean = multiecho.thermometry_signal_model(echo_times, *params)
+        signal = clean + np.random.default_rng(0).normal(0, NOISE_SD, clean.shape)
+
+        result = multiecho.fit_multiecho_thermometry(
+            signal, echo_times, b0, method="bootstrap", n_bootstrap=100
+        )
+
+        assert result.temperature_plain_sd is not None
+        assert_allclose(
+            result.temperature_uncertainty, result.temperature_plain_sd, rtol=0.3
+        )
+        assert abs(result.temperature - temperature) < 0.5
+
+    def test_regionwise_bootstrap_value_is_the_regionwise_fit(self) -> None:
+        """regionwise_bootstrap reports the fit to the region-mean signal."""
+        b0 = 3.0
+        echo_times = np.linspace(0.001, 0.024, 24)
+        signal, segmentation = _make_segmented_volume({1: 30.0}, echo_times, b0)
+        signal = signal + np.random.default_rng(5).normal(0, 0.02, signal.shape)
+
+        _, (regionwise,) = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, b0, method="regionwise"
+        )
+        _, (bootstrap,) = multiecho.fit_multiecho_thermometry_image(
+            signal,
+            segmentation,
+            echo_times,
+            b0,
+            method="regionwise_bootstrap",
+            n_bootstrap=20,
+        )
+
+        assert_allclose(bootstrap.temperature, regionwise.temperature, atol=1e-9)
+        assert regionwise.temperature_plain_sd is None
+        assert bootstrap.temperature_plain_sd is not None
+        assert bootstrap.to_dict()["temperature_plain_sd"] == (
+            bootstrap.temperature_plain_sd
+        )
+
+    def test_regionwise_bootstrap_aliased_samples_inflate_only_the_plain_sd(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An injected aliased sample inflates only the plain SD of the region.
+
+        Three bootstrap samples are given an aliased Δf (180 °C) with a passing
+        R². The value and the robust SD barely move; the plain SD does. The grid
+        (1.5 T, 32 echoes at 2 ms) is one on which the samples do not alias by
+        themselves, so the clean run is a fair reference.
+        """
+        b0 = 1.5
+        echo_times = 1.0e-3 + 2.0e-3 * np.arange(32)
+        signal, segmentation = _make_segmented_volume({1: 30.0}, echo_times, b0)
+        signal = signal + np.random.default_rng(5).normal(0, 0.02, signal.shape)
+        full_mean = np.mean(signal[segmentation == 1], axis=0)
+        alias_df = float(multiecho.calculate_df_from_temperature(180.0, b0))
+
+        def run() -> multiecho.RegionThermometryResult:
+            _, (region,) = multiecho.fit_multiecho_thermometry_image(
+                signal,
+                segmentation,
+                echo_times,
+                b0,
+                method="regionwise_bootstrap",
+                n_bootstrap=100,
+            )
+            return region
+
+        clean_run = run()
+
+        real_fit = multiecho._fit_thermometry
+        injected: list[int] = []
+
+        def fit_with_aliases(
+            echo_times: np.ndarray,
+            signal_values: np.ndarray,
+            df_init: multiecho.DfInitMethod = "multistart",
+        ) -> tuple[np.ndarray, np.ndarray, float]:
+            popt, pcov, r_squared = real_fit(echo_times, signal_values, df_init)
+            is_sample = not np.allclose(signal_values, full_mean)
+            if is_sample and len(injected) < 3:
+                injected.append(1)
+                popt = popt.copy()
+                popt[4] = alias_df
+                return popt, pcov, 0.99
+            return popt, pcov, r_squared
+
+        monkeypatch.setattr(multiecho, "_fit_thermometry", fit_with_aliases)
+        aliased_run = run()
+
+        assert len(injected) == 3
+        assert aliased_run.temperature == clean_run.temperature
+        assert clean_run.temperature_plain_sd is not None
+        assert aliased_run.temperature_plain_sd is not None
+        assert aliased_run.temperature_plain_sd > 10 * clean_run.temperature_plain_sd
+        assert_allclose(
+            aliased_run.temperature_uncertainty,
+            clean_run.temperature_uncertainty,
+            rtol=0.3,
+        )

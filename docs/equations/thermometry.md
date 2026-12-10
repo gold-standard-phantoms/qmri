@@ -285,7 +285,7 @@ For regionwise analysis with multiple voxels, bootstrap resampling can estimate 
 
 1. Repeatedly sampling voxels within a region with replacement
 2. Fitting the mean signal of each sample
-3. Computing the standard deviation of fitted temperatures
+3. Computing the robust standard deviation, 1.4826 × the median absolute deviation, of the fitted temperatures; the reported temperature is the fit to the full region-mean signal
 
 ### Comparison: PRF vs Multi-Echo Methods
 
