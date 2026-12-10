@@ -129,7 +129,7 @@ print(f"Recovered temperature: {recovered_temp:.1f}°C")
 ```python
 @dataclass(frozen=True)
 class MultiEchoResult:
-    temperature: float              # Fitted temperature in °C
+    temperature: float              # reported °C; NaN if ambiguous and unresolved
     temperature_uncertainty: float  # fit (statistical) component only, °C
     df: float                       # Fitted frequency difference in Hz
     r_squared: float                # Coefficient of determination
@@ -145,6 +145,14 @@ class MultiEchoResult:
     alias_temperature: float | None             # its temperature (°C)
     df_bounds: tuple[float, float] | None       # Δf band the fit was bounded to
     bootstrap_spread_flag: bool | None          # tail or rejections: inspect
+    # Reported value of an ambiguous fit, and the range and fit flags:
+    fitted_temperature: float                   # the branch the fit found (°C)
+    candidate_temperatures: tuple[float, float] | None  # (fitted, alias) °C
+    ambiguity_resolution: str | None            # withheld / expected_temperature /
+                                                # plausible_range / fit
+    df_at_bound: bool                           # fit ended at a range bound
+    r_squared_below_threshold: bool             # poor single fit
+    # result.flagged is True if any flag above is set
 ```
 
 ### What the Uncertainty Covers
@@ -313,7 +321,18 @@ only for extreme draws.
       other. On a 32-echo 2.16 ms train at 123.2 MHz that is below about 8 °C;
       the 0 °C end of the default range (about 233.7 Hz) even lies above the
       231.5 Hz Nyquist frequency, so a phantom near 0 °C has both candidates
-      inside the range. Treat a flagged temperature as unresolved.
+      inside the range. See "Ambiguous results" below for what is reported.
+    - **Range limit.** A range that excludes the true temperature returns its
+      bound, not the truth: with the range (10, 20) °C, a 25 °C phantom reads
+      20.000 °C. Such a result sets `df_at_bound`, and a single fit with R²
+      below `r_squared_threshold` sets `r_squared_below_threshold`.
+
+    The default range is the calibration's outer validity limit, not an
+    expected phantom temperature. It decides some results on its own: on a
+    single 2.16 ms train a 15 °C phantom reads 15 °C rather than −11.6 °C only
+    because −11.6 °C is below the range's 0 °C limit, not because the data
+    prefer it. Pipelines that know the site (for example SPIRIT QA and
+    vial-readout) should pass a site range, an expected temperature, or both.
 
     Interleaving two echo trains offset by half a spacing makes the combined
     echo times evenly spaced at ΔTE/2, which doubles the identifiable band to
@@ -321,28 +340,58 @@ only for extreme draws.
     schemes are handled from their sampling pattern; irregular echo times
     have no exact alias and keep the fit's general 0–1000 Hz bound.
 
+    For a single train, the fold 1/(2ΔTE) must lie above the beat at the
+    coldest temperature expected, with a margin of several °C: at 123.2 MHz
+    the beat at 0 °C is about 233.7 Hz, so ΔTE must be below about 2.14 ms;
+    at 63.7 MHz (1.5 T) it is about 121 Hz, so ΔTE must be below about 4.1 ms.
+
+#### Ambiguous results (proposed behaviour, for team review)
+
+When `alias_ambiguous` is set, both candidates are in `candidate_temperatures`
+as `(fitted, alias)`, and `fitted_temperature` keeps the branch the optimiser
+found. What `temperature` reports is chosen in this order:
+
+1. With `expected_temperature_celsius`, the candidate nearer to it
+   (`ambiguity_resolution == "expected_temperature"`).
+2. If the plausible range excludes the alias, the fitted branch
+   (`"plausible_range"`).
+3. Otherwise no temperature: `temperature` is NaN (`"withheld"`).
+
+The result stays flagged in every case, and a `ThermometryResultWarning` is
+emitted (by the library, the pipeline and the CLI) for any flagged result. For
+example, on a single 2.5 ms train at 123.2 MHz, phantoms at 5, 10 and 20 °C
+used to read 50.5, 45.5 and 35.6 °C, the other branch; they now report NaN
+with both candidates, or the true temperature when
+`expected_temperature_celsius=20.0` or a range such as `(0.0, 30.0)` is given.
+
+This is a proposal. Setting
+`qmri.thermometry.multiecho.AMBIGUOUS_RESULT_POLICY = "report_fit"` restores
+the previous value (the fitted branch, still flagged) without other changes.
+
 ```python
 result = multiecho.fit_multiecho_thermometry(
     signal,
     echo_times,
     imaging_frequency_mhz=123.2,
-    plausible_temperature_range=(10.0, 30.0),  # a tighter, known range
+    plausible_temperature_range=(10.0, 30.0),  # a site range
+    expected_temperature_celsius=21.0,  # e.g. the room thermometer
 )
-if result.alias_ambiguous:
-    print(
-        f"Unresolved: {result.temperature:.1f} °C or "
-        f"{result.alias_temperature:.1f} °C"
-    )
+if result.alias_ambiguous and result.candidate_temperatures is not None:
+    fitted, alias = result.candidate_temperatures
+    print(f"Ambiguous: {fitted:.1f} °C or {alias:.1f} °C, reported "
+          f"{result.temperature:.1f} °C ({result.ambiguity_resolution})")
+if result.flagged:
+    print("Check this result before using it.")
 ```
 
 <figure markdown="span">
-  ![Fitted temperatures of a 15 °C phantom from the former and the current fit](img/thermometry-alias-outcomes.png)
-  <figcaption>With Δf bounded only to 0–1000 Hz, the former fit returned the −11.6 °C alias in 10 of 300 noise realisations (a count that varies with the SciPy version and the machine) and in all 10 fits started on the alias, while the current fit returns 15 °C in every case.</figcaption>
+  ![Fitted temperatures of a 15 °C phantom from v0.1.0 and from PR #9](img/thermometry-alias-outcomes.png)
+  <figcaption>The tests' simulated signal (one 32-echo train from 1.0 ms at 2.16 ms, 15 °C at 123.2 MHz, noise SD 0.01). With Δf bounded only to 0–1000 Hz, the v0.1.0 fit returned the −11.6 °C alias in 10 of 300 noise realisations (observed once with SciPy 1.17; the count varies with the SciPy version and the machine) and in all 10 fits started on the alias, while the PR #9 fit returns 15 °C in every case. At lower SNR, or with fewer echoes, alias rates are higher.</figcaption>
 </figure>
 
 <figure markdown="span">
-  ![Temperatures at which alias_ambiguous is set for four echo-time schemes](img/thermometry-ambiguity-zone.png)
-  <figcaption>The flag is set from 0 to 7.75 °C on a single 2.16 ms train, whose 231.5 Hz Nyquist frequency falls at 1.7 °C, and from 0 to 55.5 °C on a 2.5 ms train, whose 200 Hz Nyquist frequency (27.8 °C) lies inside the default range so that the alias does too; the 1.8 ms train and the interleaved 2.16 ms pair are never flagged between 0 and 60 °C.</figcaption>
+  ![Temperatures at which alias_ambiguous is set, and where no temperature is reported, for four echo-time schemes](img/thermometry-ambiguity-zone.png)
+  <figcaption>From fit_multiecho_thermometry with its defaults (PR #9, draft): one noisy signal (SD 0.01, the tests' amplitudes and R2*) per temperature, 0–60 °C in 0.25 °C steps at 123.2 MHz, so the boundaries are one realisation, not a probability, and move out at lower SNR. The flag is set from 0 to 7.75 °C on a single 2.16 ms train, whose 231.5 Hz Nyquist frequency falls at 1.7 °C; below 3.75 °C the alias is also inside the default range and no temperature is reported, above it the alias is below 0 °C and the fitted value is reported. On a 2.5 ms train, whose 200 Hz Nyquist frequency (27.8 °C) lies inside the default range, the flag is set from 0 to 55.5 °C and no temperature is reported anywhere in that zone without an expected temperature or a site range. The 1.8 ms train and the interleaved 2.16 ms pair are never flagged between 0 and 60 °C.</figcaption>
 </figure>
 
 ### Fit Quality Assessment
@@ -445,9 +494,12 @@ for region in report.regions:
     print(f"region {region.region_id}: {region.temperature:.2f} °C")
 ```
 
-The magnetic field strength is read from a JSON sidecar (`ImagingFrequency` or
-`MagneticFieldStrength`) next to the first image unless `magnetic_field_tesla`
-is supplied explicitly.
+The centre frequency is taken from `imaging_frequency_mhz` if given, else from
+`magnetic_field_tesla`, else from the first JSON sidecar's `ImagingFrequency`
+(used directly) or `MagneticFieldStrength`. The pipeline also takes
+`plausible_temperature_range` and `expected_temperature_celsius`. The report
+lists `flagged_regions`, and each region carries its flags and candidates; a
+`ThermometryResultWarning` summarises the flagged regions.
 
 The same pipeline is available from the command line — see the
 [CLI Reference](../cli.md#qmri-thermometry-multiecho):
@@ -474,7 +526,7 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. **Use sufficient echo times**: At least 20+ echoes spanning multiple beat periods
 2. **Check R² values**: Values > 0.95 indicate good fits
 3. **Verify field strength**: Ensure correct B0 value is used
-4. **Temperature range**: Ammann et al. (reference 2) give the ethylene glycol calibration for 273–416 K (about 0 to 143 °C), and the fit is bounded to that range by default; Spees et al. (reference 3) also state it. Pass a tighter `plausible_temperature_range` where you can.
+4. **Temperature range**: Ammann et al. (reference 2) give the ethylene glycol calibration for 273–416 K (about 0 to 143 °C), and the fit is bounded to that range by default; Spees et al. (reference 3) also state it. That is an outer validity limit, not a prior for a phantom: pass a site `plausible_temperature_range` and, where known, `expected_temperature_celsius`.
 5. **SNR requirements**: Higher SNR improves fitting accuracy
 
 ### References

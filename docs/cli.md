@@ -240,7 +240,11 @@ qmri thermometry multiecho INPUT_NIFTI... -e ECHO_TIMES -s SEGMENTATION -o OUTPU
 | `--method` | `regionwise` / `voxelwise` / `regionwise_bootstrap` | `regionwise` | Analysis method. |
 | `--n-bootstrap` | INT | 100 | Number of bootstrap iterations (`regionwise_bootstrap` only). |
 | `--df-init` | `multistart` / `fixed` / `lombscargle` | `multistart` | Frequency starting-value strategy for the fit (see below). |
-| `-b`, `--field-strength` | FLOAT | None | Actual magnetic field strength in Tesla, not the nominal one (a Siemens "3 T" scanner runs at about 2.89 T). Overrides JSON sidecar detection. |
+| `-b`, `--field-strength` | FLOAT | None | Actual magnetic field strength in Tesla (ImagingFrequency / γ), not the nominal one. Prefer `--imaging-frequency`. Overrides JSON sidecar detection. |
+| `--imaging-frequency` | FLOAT | None | Scanner centre frequency in MHz (DICOM `ImagingFrequency`). Takes precedence over `--field-strength` and the sidecar. |
+| `--plausible-range` | LOW HIGH | 0 to 143 °C (273–416 K) | Temperatures (°C) the phantom can plausibly be at; the fit is bounded to them. The default is the calibration's validity range, not a prior for a phantom: pass a site range. |
+| `--no-plausible-range` | flag | off | Bound the fit only to the band the echo times can identify. |
+| `--expected-temperature` | FLOAT | None | Expected phantom temperature (°C), used only to choose between the two candidates of an ambiguous fit. |
 | `-o`, `--output-dir` | PATH | Directory of the first input image | Output directory. |
 | `--output-prefix` | STRING | Stem of the first input image | Output filename prefix. |
 
@@ -282,16 +286,26 @@ data equally well. The command bounds the fit to the beat frequencies of
 the ethylene glycol calibration, and each region in the JSON report carries
 `alias_ambiguous` and `alias_temperature`. `alias_ambiguous` is `true` when the
 competing alias cannot be excluded, for example a phantom below about 8 °C on a
-2.16 ms echo train at 123.2 MHz; `alias_temperature` is the other candidate. See
-the
+2.16 ms echo train at 123.2 MHz; `alias_temperature` is the other candidate.
+
+Proposed behaviour (for team review): if both candidates lie in the plausible
+range and no `--expected-temperature` is given, the region gets no temperature
+(NaN in the map and the report) and the command prints a warning with both
+candidates. `--expected-temperature` reports the nearer candidate; a
+`--plausible-range` that excludes the alias reports the fitted one. With the
+default range, protocols whose band straddles a fold inside it (for example a
+single 2.5 ms train at 123.2 MHz) flag every room-temperature result, so pass a
+site range. A region whose fit ends at a bound of the range, or whose R² is
+below the threshold, is also flagged and warned. See the
 [user guide](user-guide/thermometry.md#aliasing-near-the-nyquist-frequency).
 
 #### Field Strength Detection
 
 The temperature calibration is specific to ethylene glycol and depends on the
-magnetic field strength $B_0$. Unless `--field-strength` is given, $B_0$ is read
-from a JSON sidecar next to the first input image, using `ImagingFrequency`
-(divided by the proton gyromagnetic ratio) or `MagneticFieldStrength`.
+scanner centre frequency $f_0 = \gamma B_0$. It is taken from
+`--imaging-frequency` if given, else from `--field-strength`, else from a JSON
+sidecar next to the first input image: its `ImagingFrequency` (used directly)
+or, failing that, its `MagneticFieldStrength`.
 
 `ImagingFrequency` is the scanner's actual centre frequency and is preferred.
 `MagneticFieldStrength`, and a `--field-strength` of 3.0, are usually the nominal
@@ -306,8 +320,10 @@ temperature (see the [thermometry user guide](user-guide/thermometry.md)).
 #### Output
 
 - A temperature-map NIfTI (°C) co-located with the segmentation.
-- A JSON report with per-region temperatures, uncertainties, fit parameters and
-  the alias check (`alias_ambiguous`, `alias_temperature`).
+- A JSON report with per-region temperatures, uncertainties, fit parameters, the
+  alias check (`alias_ambiguous`, `alias_temperature`, `candidate_temperatures`,
+  `ambiguity_resolution`), the range and fit flags (`df_at_bound`,
+  `r_squared_below_threshold`, `flagged`) and a top-level `flagged_regions`.
 
 #### Examples
 
@@ -316,11 +332,11 @@ temperature (see the [thermometry user guide](user-guide/thermometry.md)).
 qmri thermometry multiecho echoes.nii.gz -e echo_times.txt \
     -s labels.nii.gz -o results/
 
-# Two echo blocks, bootstrap uncertainty, explicit field strength
+# Two echo blocks, bootstrap uncertainty, explicit centre frequency and site range
 qmri thermometry multiecho block1.nii.gz block2.nii.gz \
     -e te1.txt -e te2.txt -s labels.nii.gz \
     --method regionwise_bootstrap --n-bootstrap 200 \
-    --field-strength 2.89 -o results/
+    --imaging-frequency 123.2 --plausible-range 15 30 -o results/
 ```
 
 ---

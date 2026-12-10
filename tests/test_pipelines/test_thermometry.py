@@ -229,3 +229,57 @@ class TestRunMultiEchoThermometry:
                 magnetic_field_tesla=B0,
                 save_outputs=False,
             )
+
+
+class TestFrequencyAndFlags:
+    """Centre-frequency input, the expected temperature and the flag summary."""
+
+    def test_imaging_frequency_is_used_directly(self, tmp_path: Path) -> None:
+        """An explicit or sidecar ImagingFrequency is reported and used as f0."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        image_path, seg_path, te_path = _write_dataset(
+            tmp_path,
+            {1: 25.0},
+            echo_times,
+            sidecar={"ImagingFrequency": IMAGING_FREQUENCY_MHZ},
+        )
+        _, from_sidecar = run_multiecho_thermometry(
+            multiecho_files=[image_path],
+            segmentation_file=seg_path,
+            echo_times_files=[te_path],
+            save_outputs=False,
+        )
+        assert from_sidecar.imaging_frequency_mhz == pytest.approx(
+            IMAGING_FREQUENCY_MHZ
+        )
+        _, explicit = run_multiecho_thermometry(
+            multiecho_files=[image_path],
+            segmentation_file=seg_path,
+            echo_times_files=[te_path],
+            imaging_frequency_mhz=IMAGING_FREQUENCY_MHZ,
+            magnetic_field_tesla=1.5,  # the frequency takes precedence
+            save_outputs=False,
+        )
+        assert explicit.imaging_frequency_mhz == pytest.approx(IMAGING_FREQUENCY_MHZ)
+        assert explicit.regions[0].temperature == pytest.approx(25.0, abs=0.5)
+
+    def test_flagged_regions_are_reported_and_warned(self, tmp_path: Path) -> None:
+        """A range that excludes the truth flags the region and warns."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        image_path, seg_path, te_path = _write_dataset(
+            tmp_path, {1: 25.0}, echo_times, sidecar={"MagneticFieldStrength": B0}
+        )
+        with pytest.warns(
+            multiecho.ThermometryResultWarning, match="regions are flagged"
+        ):
+            _, report = run_multiecho_thermometry(
+                multiecho_files=[image_path],
+                segmentation_file=seg_path,
+                echo_times_files=[te_path],
+                plausible_temperature_range=(10.0, 20.0),
+                output_dir=tmp_path,
+            )
+        assert report.flagged_regions == [1]
+        payload = json.loads((tmp_path / "echoes_report.json").read_text())
+        assert payload["flagged_regions"] == [1]
+        assert payload["report"][0]["df_at_bound"] is True

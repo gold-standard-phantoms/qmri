@@ -11,15 +11,16 @@ At a high level it:
 - Loads a 3D segmentation/label map co-located with the images.
 - Loads echo times (in seconds) for each image, concatenates them, and sorts all
   echoes by echo time.
-- Determines the magnetic field strength $B_0$ (Tesla) from an explicit argument
-  or from a JSON sidecar (``ImagingFrequency`` in MHz or ``MagneticFieldStrength``
-  in Tesla).
+- Determines the scanner centre frequency from an explicit argument or a JSON
+  sidecar (``ImagingFrequency`` in MHz, used directly), or else the magnetic
+  field strength $B_0$ (Tesla, explicit or ``MagneticFieldStrength``).
 - Runs region-wise, voxel-wise or bootstrap region-wise fitting and (optionally)
   writes a temperature map NIfTI and a JSON report.
 """
 
 import json
 import time
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,7 @@ from qmri.thermometry.multiecho import (
     DfInitMethod,
     RegionAnalysisMethod,
     RegionThermometryResult,
+    ThermometryResultWarning,
     fit_multiecho_thermometry_image,
 )
 
@@ -57,7 +59,8 @@ class MultiEchoThermometryReport:
         segmentation_file: The segmentation/label-map path.
         output_file: Path of the saved temperature map, or ``None`` if outputs
             were not written.
-        magnetic_field_tesla: Magnetic field strength used for the calibration.
+        magnetic_field_tesla: Magnetic field strength used for the calibration
+            (ImagingFrequency / γ when the centre frequency is known).
         analysis_method: The analysis method that was run.
         n_bootstrap: Number of bootstrap samples (``None`` unless the method was
             ``regionwise_bootstrap``).
@@ -72,6 +75,11 @@ class MultiEchoThermometryReport:
             (``"Unknown"`` when no sidecar metadata was found).
         processing_date: Local date/time the pipeline finished.
         processing_time_seconds: Wall-clock processing time in seconds.
+        imaging_frequency_mhz: Centre frequency used for the calibration (MHz),
+            or ``None`` when only a field strength was available.
+        flagged_regions: Labels of the regions whose result is flagged
+            (``alias_ambiguous``, ``df_at_bound``,
+            ``r_squared_below_threshold`` or ``bootstrap_spread_flag``).
     """
 
     input_files: list[Path]
@@ -85,6 +93,8 @@ class MultiEchoThermometryReport:
     acquisition_date_time: list[str]
     processing_date: str
     processing_time_seconds: float
+    imaging_frequency_mhz: float | None = None
+    flagged_regions: list[int] | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the report."""
@@ -96,6 +106,8 @@ class MultiEchoThermometryReport:
             "processing_date": self.processing_date,
             "processing_time_seconds": self.processing_time_seconds,
             "magnetic_field_tesla": self.magnetic_field_tesla,
+            "imaging_frequency_mhz": self.imaging_frequency_mhz,
+            "flagged_regions": self.flagged_regions or [],
             "analysis_method": self.analysis_method,
             "n_bootstrap": self.n_bootstrap,
             "echo_times": self.echo_times,
@@ -112,15 +124,19 @@ def _load_echo_times(path: Path) -> NDArray[np.float64]:
     return values
 
 
-def _magnetic_field_from_sidecar(sidecar: dict[str, object]) -> float | None:
-    """Derive $B_0$ (Tesla) from a BIDS/JSON sidecar, or ``None`` if absent.
-
-    ``ImagingFrequency`` (in MHz) takes precedence over
-    ``MagneticFieldStrength`` (in Tesla).
-    """
+def _imaging_frequency_from_sidecar(sidecar: dict[str, object]) -> float | None:
+    """Return ``ImagingFrequency`` (MHz) from a BIDS/JSON sidecar, or ``None``."""
     imaging_frequency = sidecar.get("ImagingFrequency")
     if isinstance(imaging_frequency, (int, float)):
-        return float(imaging_frequency) / (GAMMA_H / 1e6)
+        return float(imaging_frequency)
+    return None
+
+
+def _magnetic_field_from_sidecar(sidecar: dict[str, object]) -> float | None:
+    """Return ``MagneticFieldStrength`` (Tesla) from a sidecar, or ``None``.
+
+    This is usually the nominal field; ``ImagingFrequency`` is preferred.
+    """
     field_strength = sidecar.get("MagneticFieldStrength")
     if isinstance(field_strength, (int, float)):
         return float(field_strength)
@@ -138,6 +154,8 @@ def run_multiecho_thermometry(
     plausible_temperature_range: tuple[float, float]
     | None = DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
     magnetic_field_tesla: float | None = None,
+    imaging_frequency_mhz: float | None = None,
+    expected_temperature_celsius: float | None = None,
     output_dir: str | Path | None = None,
     output_prefix: str | None = None,
     save_outputs: bool = True,
@@ -165,10 +183,20 @@ def run_multiecho_thermometry(
             validity range), or ``None`` for the band the echo times can
             identify. Each region in the report carries ``alias_ambiguous``
             and ``alias_temperature``. See
-            :func:`qmri.thermometry.fit_multiecho_thermometry_image`.
-        magnetic_field_tesla: Magnetic field strength in Tesla. If ``None``, it is
-            read from the first JSON sidecar containing ``ImagingFrequency`` or
+            :func:`qmri.thermometry.fit_multiecho_thermometry_image`. The
+            default is the calibration's outer validity limit, not an expected
+            temperature; pass a site range where the phantom temperature is
+            known.
+        magnetic_field_tesla: Actual magnetic field strength in Tesla. Used
+            only when no centre frequency is given or found in a sidecar.
+        imaging_frequency_mhz: Scanner centre frequency in MHz (DICOM
+            ``ImagingFrequency``). Takes precedence over every other field
+            input. If neither this nor ``magnetic_field_tesla`` is given, the
+            first sidecar's ``ImagingFrequency`` is used, or else its
             ``MagneticFieldStrength``.
+        expected_temperature_celsius: Expected phantom temperature (°C), used
+            only to choose between the candidates of an ambiguous fit. See
+            :func:`qmri.thermometry.fit_multiecho_thermometry`.
         output_dir: Directory for output files. Defaults to the directory of the
             first input image. Only used when ``save_outputs`` is ``True``.
         output_prefix: Prefix for output filenames. Defaults to the first input
@@ -186,6 +214,10 @@ def run_multiecho_thermometry(
             echo-time files differ, image dimensions/affines are inconsistent,
             an image's echo count does not match its echo times, or the magnetic
             field strength cannot be determined.
+
+    Warns:
+        ThermometryResultWarning: Once per flagged region (from the library)
+            and once with a summary of the flagged regions.
     """
     start_time = time.perf_counter()
 
@@ -230,8 +262,11 @@ def run_multiecho_thermometry(
     # Determine B0 and acquisition times from JSON sidecars.
     sidecars = [load_sidecar(p) for p in multiecho_paths]
     acquisition_date_time: list[str] = []
+    detected_frequency: float | None = None
     detected_field: float | None = None
     for sidecar in sidecars:
+        if detected_frequency is None:
+            detected_frequency = _imaging_frequency_from_sidecar(sidecar)
         if detected_field is None:
             detected_field = _magnetic_field_from_sidecar(sidecar)
         if "AcquisitionDateTime" in sidecar:
@@ -241,14 +276,26 @@ def run_multiecho_thermometry(
         else:
             acquisition_date_time.append("Unknown")
 
-    field_tesla = (
-        magnetic_field_tesla if magnetic_field_tesla is not None else detected_field
-    )
+    # Precedence: explicit frequency, explicit field, sidecar frequency,
+    # sidecar field.
+    frequency_mhz: float | None = None
+    field_tesla: float | None = None
+    if imaging_frequency_mhz is not None:
+        frequency_mhz = float(imaging_frequency_mhz)
+    elif magnetic_field_tesla is not None:
+        field_tesla = float(magnetic_field_tesla)
+    elif detected_frequency is not None:
+        frequency_mhz = detected_frequency
+    else:
+        field_tesla = detected_field
+    if frequency_mhz is not None:
+        field_tesla = frequency_mhz / (GAMMA_H / 1e6)
     if field_tesla is None:
         msg = (
             "Magnetic field strength could not be determined. Pass "
-            "magnetic_field_tesla explicitly, or provide a JSON sidecar with "
-            "'ImagingFrequency' (MHz) or 'MagneticFieldStrength' (Tesla)."
+            "imaging_frequency_mhz or magnetic_field_tesla explicitly, or provide "
+            "a JSON sidecar with 'ImagingFrequency' (MHz) or "
+            "'MagneticFieldStrength' (Tesla)."
         )
         raise ValueError(msg)
 
@@ -274,12 +321,33 @@ def run_multiecho_thermometry(
         signal=signal,
         segmentation=segmentation_image.data,
         echo_times=sorted_echo_times,
-        magnetic_field_tesla=field_tesla,
+        magnetic_field_tesla=field_tesla if frequency_mhz is None else None,
+        imaging_frequency_mhz=frequency_mhz,
         method=method,
         n_bootstrap=n_bootstrap,
         df_init=df_init,
         plausible_temperature_range=plausible_temperature_range,
+        expected_temperature_celsius=expected_temperature_celsius,
     )
+    flagged_regions = [region.region_id for region in regions if region.flagged]
+    if flagged_regions:
+        withheld = [
+            region.region_id
+            for region in regions
+            if region.ambiguity_resolution == "withheld"
+        ]
+        message = (
+            f"run_multiecho_thermometry: {len(flagged_regions)} of {len(regions)} "
+            f"regions are flagged (labels {flagged_regions}); see each region's "
+            "flags in the report."
+        )
+        if withheld:
+            message += (
+                f" No temperature is reported for labels {withheld}: their beat "
+                "is ambiguous. Pass expected_temperature_celsius or a narrower "
+                "plausible_temperature_range."
+            )
+        warnings.warn(message, ThermometryResultWarning, stacklevel=2)
 
     temperature_image = NiftiImage(
         data=temperature_map,
@@ -309,6 +377,7 @@ def run_multiecho_thermometry(
         segmentation_file=segmentation_path,
         output_file=output_path,
         magnetic_field_tesla=float(field_tesla),
+        imaging_frequency_mhz=frequency_mhz,
         analysis_method=method,
         n_bootstrap=n_bootstrap if method == "regionwise_bootstrap" else None,
         echo_times=[float(t) for t in sorted_echo_times],
@@ -316,6 +385,7 @@ def run_multiecho_thermometry(
         acquisition_date_time=acquisition_date_time,
         processing_date=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
         processing_time_seconds=time.perf_counter() - start_time,
+        flagged_regions=flagged_regions,
     )
 
     if save_outputs and out_dir is not None and prefix is not None:

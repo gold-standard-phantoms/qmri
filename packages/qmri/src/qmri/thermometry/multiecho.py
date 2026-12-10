@@ -142,8 +142,22 @@ Aliasing of the beat frequency:
       For the 2.16 ms train above (span 67 ms) that is within 7.5 Hz of
       231.5 Hz, below about 8 °C at 123.2 MHz.
 
+    What an ambiguous result reports is set by :data:`AMBIGUOUS_RESULT_POLICY`
+    (proposed for team review): the candidate nearer
+    ``expected_temperature_celsius`` if given; else the fitted branch if the
+    plausible range excludes the alternative; else no temperature (NaN), with
+    both candidates in ``candidate_temperatures``. A fit that ends at a bound
+    of the range sets ``df_at_bound``: a range that excludes the truth returns
+    its bound, not the truth. Every flagged result emits a
+    :class:`ThermometryResultWarning`.
+
     The sampling argument above is ours, from the signal model; it is
-    checked by the tests rather than taken from the references.
+    checked by the tests rather than taken from the references. The band
+    detection has been run on real echo times from two sites: a single
+    2.156 ms train gives the expected 231.9 Hz band; a four-train Philips set
+    is classed as irregular (0-1000 Hz); and a UK Biobank pair offset by 0.374
+    of a spacing is classed as a near-grid with a 629.8 Hz band, which the
+    default range (61-234 Hz at 123.26 MHz) overrides.
 
 References:
     .. [1] Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. (2010),
@@ -295,7 +309,8 @@ References:
     :data:`BOOTSTRAP_SD_RATIO_LIMIT` for why the robust value is reported).
 """
 
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -306,6 +321,10 @@ from scipy.optimize import curve_fit
 from scipy.signal import lombscargle
 
 __all__ = [
+    "AMBIGUOUS_RESULT_POLICY",
+    "DF_AT_BOUND_RELATIVE_TOLERANCE",
+    "AmbiguityResolution",
+    "ThermometryResultWarning",
     "ALIAS_AMBIGUITY_SIGMAS",
     "DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE",
     "BOOTSTRAP_REJECTED_LIMIT",
@@ -417,6 +436,15 @@ The range for which Ammann et al. 1982 give the ethylene glycol calibration,
 "between 273 and 416 K" (p. 321; reference [2] of the module). Spees et al.
 2012 ([3]) also state it, citing Van Geet 1968 ([4]) and [2]. The
 beat-frequency fit is bounded to the corresponding Δf band.
+
+This is an outer validity limit of the calibration, not an expected phantom
+temperature. A scanner phantom is far more tightly constrained (typically
+room temperature, give or take a few degrees). With this default, protocols
+whose identifiable band straddles a fold inside the range (for example a
+single 2.5 ms train at 123.2 MHz) flag every room-temperature result as
+ambiguous. Pipelines that know the site (for example SPIRIT QA and
+vial-readout) should pass a site range, ``expected_temperature_celsius``, or
+both.
 """
 
 ALIAS_AMBIGUITY_SIGMAS: float = 2.0
@@ -428,7 +456,53 @@ alone could have carried the beat across the fold, and the result sets
 ``alias_ambiguous``. The flag is also set, whatever the uncertainty, when
 the fitted Δf is within half the frequency resolution of the echo train,
 1 / (2 × span), of a fold; see the module notes on aliasing.
+
+A design choice, not taken from a source: 2 standard uncertainties is a
+conventional "could be noise" distance (about 95 % for a normal error). It is
+pinned by ``test_noise_test_flags_a_wide_uncertainty``; the resolution test
+by ``test_flag_fires_near_nyquist`` and ``test_flag_stays_clear_far_from_nyquist``.
 """
+
+AMBIGUOUS_RESULT_POLICY: Literal["withhold", "report_fit"] = "withhold"
+"""What to report as ``temperature`` when an ambiguity is not resolved.
+
+**Proposed for team review; switch to ``"report_fit"`` to revert.** When
+``alias_ambiguous`` is set and neither ``expected_temperature_celsius`` nor
+the plausible range excludes the competing candidate:
+
+- ``"withhold"`` (default): ``temperature`` is NaN. Both candidates are in
+  ``candidate_temperatures``, the fitted branch stays in
+  ``fitted_temperature``, and a :class:`ThermometryResultWarning` is emitted.
+- ``"report_fit"``: ``temperature`` is the branch the optimiser found (the
+  behaviour before this switch), still flagged and warned.
+
+An expected temperature, or a range that excludes the other candidate,
+resolves the ambiguity under either setting. The value is read when a fit
+runs, so it can be changed at run time
+(``qmri.thermometry.multiecho.AMBIGUOUS_RESULT_POLICY = "report_fit"``).
+"""
+
+DF_AT_BOUND_RELATIVE_TOLERANCE: float = 1e-4
+"""Distance from an end of the Δf band, as a fraction of its width, that counts
+as "at the bound" for ``df_at_bound``.
+
+A design choice: the bounded optimiser stops within about 1e-8 of an active
+bound, so 1e-4 of the band (0.017 Hz, about 0.014 °C, for the default band
+at 123.2 MHz) catches a fit pinned at the bound without catching a fit that
+merely lies near it. Pinned by ``TestRangeAndFitFlags``.
+"""
+
+
+class ThermometryResultWarning(UserWarning):
+    """A thermometry result is flagged: ambiguous, range-limited or poor.
+
+    Emitted by :func:`fit_multiecho_thermometry` and
+    :func:`fit_multiecho_thermometry_image` when a result sets any of
+    ``alias_ambiguous``, ``df_at_bound``, ``r_squared_below_threshold`` or
+    ``bootstrap_spread_flag``. Filter it with :mod:`warnings` to silence it;
+    the flags stay on the result.
+    """
+
 
 _ABSOLUTE_ZERO_CELSIUS: float = -273.15
 """Absolute zero in °C; the lowest temperature a plausible range may start at."""
@@ -437,7 +511,15 @@ _CALIBRATION_ZERO_DF_CELSIUS: float = 193.35
 """Temperature (°C) at which the calibration gives Δf = 0."""
 
 _ALIAS_WINDOW_THRESHOLD: float = 0.9
-"""Sampling-window value |W(s)| at or above which a shift s counts as an alias."""
+"""Sampling-window value |W(s)| at or above which a shift s counts as an alias.
+
+A design choice, not taken from a source: 1 would accept only exact grids;
+0.9 also accepts near-grids (rounded echo times, two trains offset by a small
+fraction of a spacing) whose alias fits almost as well, and errs towards the
+narrower band. Pinned by ``TestIdentifiableBand`` (even spacing, half-offset
+interleave, a small offset that keeps the single-train band, rounding).
+Checked so far only on synthetic echo times.
+"""
 
 _DUPLICATE_ECHO_TIME_S: float = 1e-6
 """Echo times closer than this (seconds) are treated as the same echo time."""
@@ -954,7 +1036,9 @@ def _check_alias(
       fold the beat appears in the samples as a slow modulation at d, under
       half a cycle over the train, which the fit confounds with the R2*
       decay. The covariance uncertainty then understates the error, so the
-      noise test alone misses it.
+      noise test alone misses it. The factor 1/2 is a design choice (our
+      sampling argument, not from a source), pinned by
+      ``test_flag_fires_near_nyquist``.
 
     Args:
         df: Fitted frequency difference (Hz).
@@ -1586,13 +1670,170 @@ def _summarise_bootstrap(
     return _BootstrapSummary(robust_sd, sd, rejected_fraction, accepted, spread_flag)
 
 
+AmbiguityResolution = Literal[
+    "withheld", "expected_temperature", "plausible_range", "fit"
+]
+"""How the reported temperature of an ambiguous result was chosen.
+
+- ``"withheld"``: neither candidate could be excluded, and
+  :data:`AMBIGUOUS_RESULT_POLICY` is ``"withhold"``; ``temperature`` is NaN.
+- ``"expected_temperature"``: the candidate nearer
+  ``expected_temperature_celsius`` was reported.
+- ``"plausible_range"``: the other candidate lies outside the plausible range,
+  so the fitted branch was reported.
+- ``"fit"``: :data:`AMBIGUOUS_RESULT_POLICY` is ``"report_fit"``; the fitted
+  branch was reported without a resolution.
+"""
+
+
+@dataclass(frozen=True)
+class _Resolution:
+    """The reported temperature of a possibly ambiguous fit.
+
+    Attributes:
+        temperature: The reported temperature (°C), NaN if withheld.
+        candidates: ``(fitted, alternative)`` temperatures (°C) when the fit
+            is ambiguous, else ``None``.
+        resolution: How ``temperature`` was chosen, or ``None`` when the fit
+            is not ambiguous.
+    """
+
+    temperature: float
+    candidates: tuple[float, float] | None
+    resolution: AmbiguityResolution | None
+
+
+def _resolve_ambiguity(
+    fitted_temperature: float,
+    alias: _AliasCheck,
+    centre_frequency_mhz: float,
+    plausible_temperature_range: tuple[float, float] | None,
+    expected_temperature_celsius: float | None,
+) -> _Resolution:
+    """Choose the temperature to report for a fit and its alias check.
+
+    See :data:`AMBIGUOUS_RESULT_POLICY` and :data:`AmbiguityResolution`.
+
+    Args:
+        fitted_temperature: Temperature of the fitted branch (°C).
+        alias: The alias check of the fit.
+        centre_frequency_mhz: Scanner centre frequency in MHz.
+        plausible_temperature_range: The caller's range in °C, or ``None``
+            (then only the calibration's limits, absolute zero to 193.35 °C,
+            can exclude a candidate).
+        expected_temperature_celsius: The caller's expected temperature, or
+            ``None``.
+
+    Returns:
+        The reported temperature, the candidates and the resolution.
+    """
+    if not alias.ambiguous or alias.alternative_df is None:
+        return _Resolution(fitted_temperature, None, None)
+    alternative = float(
+        calculate_temperature_from_df(
+            alias.alternative_df, imaging_frequency_mhz=centre_frequency_mhz
+        )
+    )
+    candidates = (fitted_temperature, alternative)
+    if not np.isfinite(fitted_temperature):
+        return _Resolution(fitted_temperature, candidates, None)
+    if expected_temperature_celsius is not None:
+        nearer = min(
+            candidates, key=lambda value: abs(value - expected_temperature_celsius)
+        )
+        return _Resolution(nearer, candidates, "expected_temperature")
+    low, high = (
+        (_ABSOLUTE_ZERO_CELSIUS, _CALIBRATION_ZERO_DF_CELSIUS)
+        if plausible_temperature_range is None
+        else plausible_temperature_range
+    )
+    tolerance = 1e-6 * max(abs(low), abs(high), 1.0)
+    if not (low - tolerance <= alternative <= high + tolerance):
+        return _Resolution(fitted_temperature, candidates, "plausible_range")
+    if AMBIGUOUS_RESULT_POLICY == "withhold":
+        return _Resolution(float("nan"), candidates, "withheld")
+    return _Resolution(fitted_temperature, candidates, "fit")
+
+
+def _df_at_bound(df: float, df_bounds: tuple[float, float]) -> bool:
+    """Whether a fitted Δf sits at an end of the band it was bounded to."""
+    if not np.isfinite(df):
+        return False
+    lower, upper = df_bounds
+    tolerance = DF_AT_BOUND_RELATIVE_TOLERANCE * max(upper - lower, 1e-12)
+    return bool(abs(df - lower) <= tolerance or abs(df - upper) <= tolerance)
+
+
+def _flag_reasons(
+    alias_ambiguous: bool,
+    df_at_bound: bool,
+    r_squared_below_threshold: bool,
+    bootstrap_spread_flag: bool | None,
+) -> list[str]:
+    """Return a short reason for each flag that is set."""
+    reasons = []
+    if alias_ambiguous:
+        reasons.append("an alias of the beat cannot be excluded")
+    if df_at_bound:
+        reasons.append(
+            "the fit ended at a bound of the plausible range (the truth may lie "
+            "outside it)"
+        )
+    if r_squared_below_threshold:
+        reasons.append("the fit's R² is below the threshold")
+    if bootstrap_spread_flag:
+        reasons.append("the bootstrap spread has a tail or many rejected resamples")
+    return reasons
+
+
+def _warn_flagged(
+    where: str,
+    reasons: list[str],
+    resolution: _Resolution,
+    fitted_temperature: float,
+    stacklevel: int,
+) -> None:
+    """Emit a :class:`ThermometryResultWarning` if any flag is set."""
+    if not reasons:
+        return
+    message = f"{where}: " + "; ".join(reasons) + "."
+    if resolution.candidates is not None:
+        first, second = resolution.candidates
+        message += (
+            f" Candidate temperatures {first:.2f} °C (fitted) and "
+            f"{second:.2f} °C (alias)"
+        )
+        if resolution.resolution == "withheld":
+            message += (
+                "; no temperature is reported. Pass expected_temperature_celsius "
+                "or a plausible_temperature_range that excludes one of them."
+            )
+        elif resolution.resolution == "expected_temperature":
+            message += (
+                f"; reported {resolution.temperature:.2f} °C, the one nearer the "
+                "expected temperature."
+            )
+        elif resolution.resolution == "plausible_range":
+            message += (
+                f"; reported {resolution.temperature:.2f} °C, as the alias is "
+                "outside the plausible range."
+            )
+        else:
+            message += f"; reported the fitted {fitted_temperature:.2f} °C."
+    warnings.warn(message, ThermometryResultWarning, stacklevel=stacklevel + 1)
+
+
 @dataclass(frozen=True)
 class MultiEchoResult:
     """Result of multi-echo dual-resonance thermometry fitting.
 
     Attributes:
-        temperature: Estimated temperature in degrees Celsius, from the single
-            best fit (for both methods).
+        temperature: The reported temperature in degrees Celsius. It is the
+            single best fit's (``fitted_temperature``, for both methods)
+            unless the fit is ambiguous: then it is the candidate chosen by
+            ``expected_temperature_celsius`` or the plausible range, or NaN
+            when neither resolves it (see ``ambiguity_resolution`` and
+            :data:`AMBIGUOUS_RESULT_POLICY`).
         temperature_uncertainty: Fit (statistical) component of the
             standard uncertainty of the temperature (°C), a Type A
             evaluation. It is not the combined standard uncertainty: it
@@ -1602,10 +1843,13 @@ class MultiEchoResult:
             robust standard deviation of the bootstrap temperatures:
             1.4826 × their median absolute deviation (:data:`MAD_TO_SD`),
             over the resamples that pass the R² threshold.
+            It applies to either candidate of an ambiguous fit.
         df: Fitted frequency difference in Hz, from the single best fit.
         r_squared: Coefficient of determination (R²) of the single best fit.
         fitted_params: Fitted parameters [A1, A2, R2*1, R2*2, df, dphi_deg]
-            of the single best fit.
+            of the single best fit. ``df``, ``fitted_params`` and the
+            bootstrap fields always describe the fitted branch, even when
+            ``temperature`` is the other candidate.
         n_bootstrap: Number of bootstrap samples (None for single fit).
         temperature_uncertainty_sd: Bootstrap only: the plain sample standard
             deviation of the accepted bootstrap temperatures (°C). It is not
@@ -1625,7 +1869,8 @@ class MultiEchoResult:
             the band if there is one, otherwise the mirror image of ``df``
             about the nearest fold. ``None`` for irregular echo times (no
             exact alias) or a failed fit.
-        alias_temperature: Temperature of ``alias_df`` (°C), or ``None``.
+        alias_temperature: Temperature of ``alias_df`` (°C), or ``None``
+            (also when it would be below absolute zero).
         df_bounds: The ``(lower, upper)`` band (Hz) the Δf fit was bounded to.
         bootstrap_spread_flag: Bootstrap only: ``True`` when the plain SD is
             more than :data:`BOOTSTRAP_SD_RATIO_LIMIT` times the robust one,
@@ -1633,6 +1878,18 @@ class MultiEchoResult:
             were rejected, or no resample was accepted. Then the robust
             value hides a tail or a selection, and the resample temperatures
             should be inspected.
+        fitted_temperature: Temperature of the single best fit (°C), the
+            branch the optimiser found. Equal to ``temperature`` unless an
+            ambiguity was resolved to the other candidate or withheld.
+        candidate_temperatures: ``(fitted, alternative)`` temperatures (°C)
+            when ``alias_ambiguous`` is set, else ``None``.
+        ambiguity_resolution: How ``temperature`` was chosen for an ambiguous
+            fit (:data:`AmbiguityResolution`), or ``None``.
+        df_at_bound: ``True`` when the fitted Δf sits at an end of
+            ``df_bounds``. A range that excludes the truth returns its
+            bound, not the truth, so the temperature is then a limit.
+        r_squared_below_threshold: ``True`` when the single fit's R² is below
+            ``r_squared_threshold`` (or NaN).
     """
 
     temperature: float
@@ -1649,17 +1906,40 @@ class MultiEchoResult:
     alias_temperature: float | None = None
     df_bounds: tuple[float, float] | None = None
     bootstrap_spread_flag: bool | None = None
+    fitted_temperature: float = float("nan")
+    candidate_temperatures: tuple[float, float] | None = None
+    ambiguity_resolution: AmbiguityResolution | None = None
+    df_at_bound: bool = False
+    r_squared_below_threshold: bool = False
+
+    @property
+    def flagged(self) -> bool:
+        """Whether any flag is set: ambiguous, at a bound, poor fit or spread."""
+        return bool(
+            self.alias_ambiguous
+            or self.df_at_bound
+            or self.r_squared_below_threshold
+            or self.bootstrap_spread_flag
+        )
 
 
 def _alias_temperature(check: _AliasCheck, centre_frequency_mhz: float) -> float | None:
-    """Return the temperature of the alternative Δf of an alias check, if any."""
+    """Return the temperature of the alternative Δf of an alias check, if any.
+
+    ``None`` without an alternative, or when the alternative's temperature is
+    below absolute zero (an alias far beyond the calibration, for example
+    about a fold of an interleaved train), where it means nothing.
+    """
     if check.alternative_df is None:
         return None
-    return float(
+    temperature = float(
         calculate_temperature_from_df(
             check.alternative_df, imaging_frequency_mhz=centre_frequency_mhz
         )
     )
+    if temperature < _ABSOLUTE_ZERO_CELSIUS:
+        return None
+    return temperature
 
 
 def _df_uncertainty_from_temperature(
@@ -1685,6 +1965,7 @@ def fit_multiecho_thermometry(
     bootstrap_scheme: BootstrapScheme = "residual",
     plausible_temperature_range: tuple[float, float]
     | None = DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
+    expected_temperature_celsius: float | None = None,
 ) -> MultiEchoResult:
     """Fit multi-echo signal to dual-resonance model for thermometry.
 
@@ -1770,6 +2051,15 @@ def fit_multiecho_thermometry(
     ``alias_ambiguous`` and gives the alternative in ``alias_temperature``.
     The noise test uses the reported uncertainty (covariance or bootstrap).
 
+    Ambiguous results (proposed policy, :data:`AMBIGUOUS_RESULT_POLICY`): the
+    candidates are in ``candidate_temperatures``. With
+    ``expected_temperature_celsius`` the nearer one is reported; otherwise,
+    if the plausible range excludes the alternative, the fitted branch is
+    reported; otherwise ``temperature`` is NaN. The result stays flagged in
+    every case, and a :class:`ThermometryResultWarning` is emitted for any
+    flagged result (ambiguous, ``df_at_bound``, ``r_squared_below_threshold``
+    or ``bootstrap_spread_flag``).
+
     Sources (module references): resampling centred residuals with the
     design held fixed follows [8], which treats linear models (the extension
     to this nonlinear fit is ours), with [5] and [6]; the sqrt(1 - h)
@@ -1812,11 +2102,24 @@ def fit_multiecho_thermometry(
             (273-416 K, the range Ammann et al. 1982 give for the
             calibration); pass a tighter range where the phantom temperature
             is better known, or ``None`` to bound the fit to the identifiable
-            band of the echo times instead.
+            band of the echo times instead. The default is an outer validity
+            limit of the calibration, not an expected temperature (see
+            :data:`DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE`). A range that
+            excludes the truth returns its bound (``df_at_bound``), not the
+            truth.
+        expected_temperature_celsius: The temperature the phantom is
+            expected to be at (°C), for example from a room or probe
+            reading. Used only to choose between the candidates of an
+            ambiguous fit: the nearer one is reported. ``None`` (default)
+            gives no preference.
 
     Returns:
         MultiEchoResult containing temperature, uncertainty, fit parameters
         and the alias check.
+
+    Warns:
+        ThermometryResultWarning: When the result is flagged (see
+            :attr:`MultiEchoResult.flagged`).
 
     Raises:
         ValueError: If signal and echo_times have different lengths, if
@@ -1921,17 +2224,24 @@ def fit_multiecho_thermometry(
             df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
         )
         alias = _check_alias(df, df_uncertainty, df_bounds, sampling)
-        return MultiEchoResult(
-            temperature=temperature,
-            temperature_uncertainty=temp_uncertainty,
-            df=df,
-            r_squared=r_squared_val,
-            fitted_params=popt,
-            n_bootstrap=None,
-            alias_ambiguous=alias.ambiguous,
-            alias_df=alias.alternative_df,
-            alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
-            df_bounds=df_bounds,
+        return _finish_result(
+            MultiEchoResult(
+                temperature=temperature,
+                temperature_uncertainty=temp_uncertainty,
+                df=df,
+                r_squared=r_squared_val,
+                fitted_params=popt,
+                n_bootstrap=None,
+                alias_ambiguous=alias.ambiguous,
+                alias_df=alias.alternative_df,
+                alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
+                df_bounds=df_bounds,
+            ),
+            alias,
+            centre_frequency_mhz,
+            plausible_temperature_range,
+            expected_temperature_celsius,
+            r_squared_threshold,
         )
 
     rng = np.random.default_rng(seed=RANDOM_SEED)
@@ -1965,22 +2275,87 @@ def fit_multiecho_thermometry(
         sampling,
     )
 
-    return MultiEchoResult(
-        temperature=temperature,
-        temperature_uncertainty=summary.robust_sd,
-        df=df,
-        r_squared=r_squared_val,
-        fitted_params=popt,
-        n_bootstrap=n_bootstrap,
-        temperature_uncertainty_sd=summary.sd,
-        bootstrap_rejected_fraction=summary.rejected_fraction,
-        bootstrap_temperatures=bootstrap_temperatures[summary.accepted],
-        alias_ambiguous=alias.ambiguous,
-        alias_df=alias.alternative_df,
-        alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
-        df_bounds=df_bounds,
-        bootstrap_spread_flag=summary.spread_flag,
+    return _finish_result(
+        MultiEchoResult(
+            temperature=temperature,
+            temperature_uncertainty=summary.robust_sd,
+            df=df,
+            r_squared=r_squared_val,
+            fitted_params=popt,
+            n_bootstrap=n_bootstrap,
+            temperature_uncertainty_sd=summary.sd,
+            bootstrap_rejected_fraction=summary.rejected_fraction,
+            bootstrap_temperatures=bootstrap_temperatures[summary.accepted],
+            alias_ambiguous=alias.ambiguous,
+            alias_df=alias.alternative_df,
+            alias_temperature=_alias_temperature(alias, centre_frequency_mhz),
+            df_bounds=df_bounds,
+            bootstrap_spread_flag=summary.spread_flag,
+        ),
+        alias,
+        centre_frequency_mhz,
+        plausible_temperature_range,
+        expected_temperature_celsius,
+        r_squared_threshold,
     )
+
+
+def _finish_result(
+    result: MultiEchoResult,
+    alias: _AliasCheck,
+    centre_frequency_mhz: float,
+    plausible_temperature_range: tuple[float, float] | None,
+    expected_temperature_celsius: float | None,
+    r_squared_threshold: float,
+) -> MultiEchoResult:
+    """Resolve an ambiguity, set the range and fit flags, and warn if flagged.
+
+    Args:
+        result: The result with the single fit's temperature.
+        alias: The alias check of the fit.
+        centre_frequency_mhz: Scanner centre frequency in MHz.
+        plausible_temperature_range: The caller's range (°C), or ``None``.
+        expected_temperature_celsius: The caller's expected temperature, or
+            ``None``.
+        r_squared_threshold: The R² threshold of the fit.
+
+    Returns:
+        The result with the reported temperature and the flags.
+    """
+    fitted_temperature = result.temperature
+    resolution = _resolve_ambiguity(
+        fitted_temperature,
+        alias,
+        centre_frequency_mhz,
+        plausible_temperature_range,
+        expected_temperature_celsius,
+    )
+    at_bound = result.df_bounds is not None and _df_at_bound(
+        result.df, result.df_bounds
+    )
+    poor_fit = not (result.r_squared >= r_squared_threshold)
+    finished = replace(
+        result,
+        temperature=resolution.temperature,
+        fitted_temperature=fitted_temperature,
+        candidate_temperatures=resolution.candidates,
+        ambiguity_resolution=resolution.resolution,
+        df_at_bound=at_bound,
+        r_squared_below_threshold=poor_fit,
+    )
+    _warn_flagged(
+        "fit_multiecho_thermometry",
+        _flag_reasons(
+            finished.alias_ambiguous,
+            at_bound,
+            poor_fit,
+            finished.bootstrap_spread_flag,
+        ),
+        resolution,
+        fitted_temperature,
+        stacklevel=3,
+    )
+    return finished
 
 
 RegionAnalysisMethod = Literal["regionwise", "voxelwise", "regionwise_bootstrap"]
@@ -2005,9 +2380,11 @@ class RegionThermometryResult:
         region_id: The integer label of the region in the segmentation.
         region_size: Number of voxels in the region.
         temperature: Representative region temperature in °C. For ``voxelwise``
-            this is the inverse-variance weighted mean of voxel temperatures; for
-            both region methods it is the temperature of the single fit of the
-            region-mean signal.
+            this is the inverse-variance weighted mean of the reported voxel
+            temperatures; for both region methods it is the temperature of the
+            single fit of the region-mean signal. If the region's fit is
+            ambiguous it is resolved as in :class:`MultiEchoResult`, and is
+            NaN when withheld (see ``ambiguity_resolution``).
         temperature_uncertainty: Fit (statistical) component of the
             standard uncertainty of ``temperature`` in °C, with coverage
             factor ``coverage_factor``. It is not the combined standard
@@ -2043,6 +2420,19 @@ class RegionThermometryResult:
         bootstrap_spread_flag: ``regionwise_bootstrap`` only: as
             :attr:`MultiEchoResult.bootstrap_spread_flag`; ``None`` for the
             other methods.
+        fitted_temperature: The region temperature before any ambiguity was
+            resolved (°C).
+        candidate_temperatures: ``(fitted, alternative)`` region temperatures
+            (°C) when ``alias_ambiguous`` is set and there is an alternative,
+            else ``None``.
+        ambiguity_resolution: As :attr:`MultiEchoResult.ambiguity_resolution`,
+            for the region temperature.
+        df_at_bound: For the region methods, whether the region-mean fit sits
+            at an end of the Δf band; for ``voxelwise``, whether any voxel fit
+            does.
+        r_squared_below_threshold: For the region methods, whether the
+            region-mean fit's R² is below the threshold; for ``voxelwise``,
+            whether the median voxel R² is.
     """
 
     region_id: int
@@ -2061,6 +2451,21 @@ class RegionThermometryResult:
     alias_ambiguous: bool = False
     alias_temperature: float | None = None
     bootstrap_spread_flag: bool | None = None
+    fitted_temperature: float = float("nan")
+    candidate_temperatures: tuple[float, float] | None = None
+    ambiguity_resolution: AmbiguityResolution | None = None
+    df_at_bound: bool = False
+    r_squared_below_threshold: bool = False
+
+    @property
+    def flagged(self) -> bool:
+        """Whether any flag is set: ambiguous, at a bound, poor fit or spread."""
+        return bool(
+            self.alias_ambiguous
+            or self.df_at_bound
+            or self.r_squared_below_threshold
+            or self.bootstrap_spread_flag
+        )
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the region results."""
@@ -2085,6 +2490,16 @@ class RegionThermometryResult:
             "alias_ambiguous": self.alias_ambiguous,
             "alias_temperature": self.alias_temperature,
             "bootstrap_spread_flag": self.bootstrap_spread_flag,
+            "fitted_temperature": self.fitted_temperature,
+            "candidate_temperatures": (
+                list(self.candidate_temperatures)
+                if self.candidate_temperatures is not None
+                else None
+            ),
+            "ambiguity_resolution": self.ambiguity_resolution,
+            "df_at_bound": self.df_at_bound,
+            "r_squared_below_threshold": self.r_squared_below_threshold,
+            "flagged": self.flagged,
         }
 
 
@@ -2101,6 +2516,7 @@ def fit_multiecho_thermometry_image(
     imaging_frequency_mhz: float | None = None,
     plausible_temperature_range: tuple[float, float]
     | None = DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE,
+    expected_temperature_celsius: float | None = None,
 ) -> tuple[NDArray[np.floating], list[RegionThermometryResult]]:
     r"""Fit multi-echo thermometry over a segmented image volume.
 
@@ -2153,6 +2569,12 @@ def fit_multiecho_thermometry_image(
             :func:`fit_multiecho_thermometry` and the module notes on
             aliasing; each region reports ``alias_ambiguous`` and
             ``alias_temperature``.
+        expected_temperature_celsius: Expected phantom temperature (°C),
+            used only to choose between the candidates of an ambiguous fit
+            (per voxel for ``voxelwise``, and for each region). See
+            :func:`fit_multiecho_thermometry` and
+            :data:`AMBIGUOUS_RESULT_POLICY`; a withheld region gets NaN in
+            the map.
 
     Returns:
         A tuple ``(temperature_map, results)`` where ``temperature_map`` is a 3D
@@ -2166,6 +2588,10 @@ def fit_multiecho_thermometry_image(
             ``magnetic_field_tesla`` and ``imaging_frequency_mhz`` are given, or
             if ``n_bootstrap`` is less than 2 for ``regionwise_bootstrap``, or
             if ``plausible_temperature_range`` is invalid.
+
+    Warns:
+        ThermometryResultWarning: Once per flagged region (see
+            :attr:`RegionThermometryResult.flagged`).
     """
     signal = np.asarray(signal, dtype=np.float64)
     segmentation = np.asarray(segmentation)
@@ -2236,6 +2662,8 @@ def fit_multiecho_thermometry_image(
         region_rejected_fraction: float | None = None
         region_alias = _AliasCheck(False, None)
         region_spread_flag: bool | None = None
+        region_at_bound = False
+        region_poor_fit = False
 
         if method == "regionwise":
             region_signal = np.array(
@@ -2250,6 +2678,8 @@ def fit_multiecho_thermometry_image(
             df = float(popt[4])
             df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
             region_alias = _check_alias(df, df_uncertainty, df_bounds, sampling)
+            region_at_bound = _df_at_bound(df, df_bounds)
+            region_poor_fit = not (r_squared_value >= r_squared_threshold)
             region_temperature = float(
                 calculate_temperature_from_df(
                     df, imaging_frequency_mhz=centre_frequency_mhz
@@ -2258,7 +2688,6 @@ def fit_multiecho_thermometry_image(
             region_uncertainty = calculate_temperature_uncertainty(
                 df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
             )
-            temperature_map[region_mask] = region_temperature
 
             temperature_values_list.append(region_temperature)
             uncertainty_values_list.append(region_uncertainty)
@@ -2276,14 +2705,21 @@ def fit_multiecho_thermometry_image(
                 )
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
-                any_voxel_ambiguous |= _check_alias(
-                    df, df_uncertainty, df_bounds, sampling
-                ).ambiguous
-                voxel_temperature = float(
-                    calculate_temperature_from_df(
-                        df, imaging_frequency_mhz=centre_frequency_mhz
-                    )
-                )
+                voxel_alias = _check_alias(df, df_uncertainty, df_bounds, sampling)
+                any_voxel_ambiguous |= voxel_alias.ambiguous
+                region_at_bound |= _df_at_bound(df, df_bounds)
+                # Each voxel reports its resolved temperature (NaN if withheld).
+                voxel_temperature = _resolve_ambiguity(
+                    float(
+                        calculate_temperature_from_df(
+                            df, imaging_frequency_mhz=centre_frequency_mhz
+                        )
+                    ),
+                    voxel_alias,
+                    centre_frequency_mhz,
+                    plausible_temperature_range,
+                    expected_temperature_celsius,
+                ).temperature
                 voxel_uncertainty = calculate_temperature_uncertainty(
                     df_uncertainty, imaging_frequency_mhz=centre_frequency_mhz
                 )
@@ -2334,6 +2770,12 @@ def fit_multiecho_thermometry_image(
                 region_check.ambiguous or any_voxel_ambiguous,
                 region_check.alternative_df,
             )
+            voxel_r_squared = np.array(r_squared_list)
+            finite_r_squared = voxel_r_squared[np.isfinite(voxel_r_squared)]
+            region_poor_fit = not (
+                finite_r_squared.size > 0
+                and float(np.median(finite_r_squared)) >= r_squared_threshold
+            )
 
         else:  # regionwise_bootstrap
             flat_signal = signal.reshape(-1, n_echoes)
@@ -2341,9 +2783,11 @@ def fit_multiecho_thermometry_image(
             # The reported temperature is the single fit of the region mean;
             # the voxel bootstrap only supplies its uncertainty.
             full_signal = np.mean(flat_signal[region_flat_indices], axis=0)
-            full_popt, _, _ = _fit_thermometry(
+            full_popt, _, full_r_squared = _fit_thermometry(
                 echo_times, full_signal, df_init, df_bounds
             )
+            region_at_bound = _df_at_bound(float(full_popt[4]), df_bounds)
+            region_poor_fit = not (full_r_squared >= r_squared_threshold)
             region_temperature = float(
                 calculate_temperature_from_df(
                     full_popt[4], imaging_frequency_mhz=centre_frequency_mhz
@@ -2394,7 +2838,30 @@ def fit_multiecho_thermometry_image(
                 sampling,
             )
             region_spread_flag = summary.spread_flag
+
+        fitted_region_temperature = region_temperature
+        resolution = _resolve_ambiguity(
+            fitted_region_temperature,
+            region_alias,
+            centre_frequency_mhz,
+            plausible_temperature_range,
+            expected_temperature_celsius,
+        )
+        region_temperature = resolution.temperature
+        if method != "voxelwise":
             temperature_map[region_mask] = region_temperature
+        _warn_flagged(
+            f"fit_multiecho_thermometry_image, region {int(region)}",
+            _flag_reasons(
+                region_alias.ambiguous,
+                region_at_bound,
+                region_poor_fit,
+                region_spread_flag,
+            ),
+            resolution,
+            fitted_region_temperature,
+            stacklevel=2,
+        )
 
         r_squared = np.array(r_squared_list)
         fitted_params = np.array(fitted_params_list)
@@ -2424,6 +2891,11 @@ def fit_multiecho_thermometry_image(
                     region_alias, centre_frequency_mhz
                 ),
                 bootstrap_spread_flag=region_spread_flag,
+                fitted_temperature=fitted_region_temperature,
+                candidate_temperatures=resolution.candidates,
+                ambiguity_resolution=resolution.resolution,
+                df_at_bound=region_at_bound,
+                r_squared_below_threshold=region_poor_fit,
             )
         )
 

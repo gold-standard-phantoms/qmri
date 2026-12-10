@@ -26,6 +26,7 @@ import argparse
 import subprocess
 import sys
 import types
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -827,11 +828,12 @@ N_ALIAS_START = 10
 
 
 def figure_alias_outcomes(main: types.ModuleType, out_dir: Path) -> None:
-    """Figure 4: fitted temperatures over noise realisations, former and current.
+    """Figure 4: fitted temperatures over noise realisations, v0.1.0 and PR #9.
 
-    The former fit is ``_fit_thermometry(..., "multistart")`` from ``main`` at
-    :data:`MAIN_SHA` (Δf bounded to 0-1000 Hz); the current fit is
-    :func:`multiecho.fit_multiecho_thermometry` with its defaults. The second
+    The v0.1.0 fit is ``_fit_thermometry(..., "multistart")`` from ``main`` at
+    :data:`MAIN_SHA` (Δf bounded to 0-1000 Hz); the PR #9 fit is
+    :func:`multiecho.fit_multiecho_thermometry` with its defaults (its
+    ``fitted_temperature``, the branch the fit found). The second
     group repeats the explicit construction of the regression test: each fit
     starts on the alias.
 
@@ -855,7 +857,7 @@ def figure_alias_outcomes(main: types.ModuleType, out_dir: Path) -> None:
             current.append(
                 multiecho.fit_multiecho_thermometry(
                     signal, ECHO_TIMES, imaging_frequency_mhz=CENTRE_FREQUENCY_MHZ
-                ).temperature
+                ).fitted_temperature
             )
 
     former_started, current_started = [], []
@@ -872,10 +874,10 @@ def figure_alias_outcomes(main: types.ModuleType, out_dir: Path) -> None:
         current_started.append(temperature_of(float(popt[4])))
 
     columns = [
-        (0.0, np.array(former), ORANGE, "former"),
-        (1.0, np.array(current), BLUE, "current"),
-        (2.6, np.array(former_started), ORANGE, "former"),
-        (3.6, np.array(current_started), BLUE, "current"),
+        (0.0, np.array(former), ORANGE, "v0.1.0 / main"),
+        (1.0, np.array(current), BLUE, "PR #9 (draft)"),
+        (2.6, np.array(former_started), ORANGE, "v0.1.0 / main"),
+        (3.6, np.array(current_started), BLUE, "PR #9 (draft)"),
     ]
 
     def on_alias(values: NDArray[np.float64]) -> int:
@@ -941,7 +943,12 @@ def figure_alias_outcomes(main: types.ModuleType, out_dir: Path) -> None:
     )
     ax.set_xticks(
         [x for x, *_ in columns],
-        ["former", "current", "former", "current"],
+        [
+            "v0.1.0 /\nmain",
+            "PR #9\n(draft)",
+            "v0.1.0 /\nmain",
+            "PR #9\n(draft)",
+        ],
     )
     ax.tick_params(axis="x", length=0, labelcolor=INK, labelsize=10)
     for x_centre, text in (
@@ -992,10 +999,13 @@ def _interleaved_pair(spacing_s: float) -> NDArray[np.float64]:
 
 
 def figure_ambiguity_zone(out_dir: Path) -> None:
-    """Figure 5: temperatures at which ``alias_ambiguous`` is set.
+    """Figure 5: where ``alias_ambiguous`` is set, and what is then reported.
 
-    Each temperature gets a noisy signal (SD 0.01, the same seed throughout)
-    fitted by :func:`multiecho.fit_multiecho_thermometry` with its defaults.
+    Each temperature gets one noisy signal (SD 0.01, the same seed throughout)
+    fitted by :func:`multiecho.fit_multiecho_thermometry` with its defaults,
+    so the boundaries are one realisation, not a probability. A flagged
+    result is either withheld (temperature NaN: both candidates lie in the
+    default range) or resolved because the alias lies outside it.
 
     Args:
         out_dir: Directory for the PNG.
@@ -1012,7 +1022,7 @@ def figure_ambiguity_zone(out_dir: Path) -> None:
     fig, ax = plt.subplots(figsize=(8.6, 4.6))
     rows = np.arange(len(schemes))[::-1].astype(float)
     for y, (name, echo_times) in zip(rows, schemes, strict=True):
-        flags = []
+        flags, withheld_flags = [], []
         for temperature in AMBIGUITY_TEMPERATURES:
             params = true_params(float(temperature))
             signal = multiecho.thermometry_signal_model(
@@ -1020,11 +1030,15 @@ def figure_ambiguity_zone(out_dir: Path) -> None:
             ) + np.random.default_rng(AMBIGUITY_SEED).normal(
                 0, NOISE_SD, echo_times.shape
             )
-            result = multiecho.fit_multiecho_thermometry(
-                signal, echo_times, imaging_frequency_mhz=CENTRE_FREQUENCY_MHZ
-            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", multiecho.ThermometryResultWarning)
+                result = multiecho.fit_multiecho_thermometry(
+                    signal, echo_times, imaging_frequency_mhz=CENTRE_FREQUENCY_MHZ
+                )
             flags.append(result.alias_ambiguous)
+            withheld_flags.append(result.ambiguity_resolution == "withheld")
         flagged = AMBIGUITY_TEMPERATURES[np.array(flags, dtype=bool)]
+        withheld = AMBIGUITY_TEMPERATURES[np.array(withheld_flags, dtype=bool)]
         nyquist = multiecho.identifiable_df_band(echo_times)[1]
         nyquist_temperature = temperature_of(nyquist)
         ax.broken_barh(
@@ -1033,6 +1047,13 @@ def figure_ambiguity_zone(out_dir: Path) -> None:
             facecolors=BLUE,
             edgecolors="none",
             zorder=3,
+        )
+        ax.broken_barh(
+            [(t - step / 2, step) for t in withheld],
+            (y - 0.16, 0.32),
+            facecolors=ORANGE,
+            edgecolors="none",
+            zorder=4,
         )
         ax.plot(
             [AMBIGUITY_TEMPERATURES[0], AMBIGUITY_TEMPERATURES[-1]],
@@ -1043,9 +1064,16 @@ def figure_ambiguity_zone(out_dir: Path) -> None:
         )
         if flagged.size:
             summary = _minus(f"flagged {flagged.min():.2f}–{flagged.max():.2f} °C")
+            if withheld.size:
+                summary += _minus(
+                    f"; withheld {withheld.min():.2f}–{withheld.max():.2f} °C"
+                )
         else:
             summary = "never flagged"
-        where = f"Nyquist {nyquist:.1f} Hz, at {nyquist_temperature:.1f} °C"
+        if low <= nyquist_temperature <= high:
+            where = f"Nyquist {nyquist:.1f} Hz, at {nyquist_temperature:.1f} °C"
+        else:
+            where = f"Nyquist {nyquist:.1f} Hz: fold outside the plausible range"
         ax.text(
             61.0,
             y + 0.1,
@@ -1075,7 +1103,13 @@ def figure_ambiguity_zone(out_dir: Path) -> None:
             f"(Nyquist at {nyquist_temperature:.2f} °C); "
             + (
                 f"flagged {flagged.size} of {AMBIGUITY_TEMPERATURES.size}, "
-                f"{flagged.min():.2f}-{flagged.max():.2f} °C"
+                f"{flagged.min():.2f}-{flagged.max():.2f} °C; withheld "
+                f"{withheld.size}"
+                + (
+                    f", {withheld.min():.2f}-{withheld.max():.2f} °C"
+                    if withheld.size
+                    else ""
+                )
                 if flagged.size
                 else "never flagged"
             )
@@ -1100,11 +1134,15 @@ def figure_ambiguity_zone(out_dir: Path) -> None:
     ax.set_ylim(rows[-1] - 0.6, y_range + 0.45)
     ax.spines["left"].set_visible(False)
     ax.set_xlabel("Phantom temperature (°C), centre frequency 123.2 MHz")
-    _panel_label(ax, "Where alias_ambiguous is set: 32 echoes from 1.0 ms")
+    _panel_label(
+        ax, "Where alias_ambiguous is set (PR #9, draft): 32 echoes from 1.0 ms"
+    )
     ax.text(
         0.0,
         -0.2,
-        "blue: alias_ambiguous is True;  black tick: the Nyquist frequency",
+        "blue: flagged, alias outside the range, fitted value reported;  "
+        "orange: flagged, no temperature reported;\nblack tick: the Nyquist "
+        "frequency.  One noise draw (SD 0.01) per temperature.",
         transform=ax.transAxes,
         ha="left",
         va="top",

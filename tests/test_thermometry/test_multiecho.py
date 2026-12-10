@@ -1608,6 +1608,8 @@ class TestInterleavedTrains:
             # The competing alias is about the interleaved fold, not 231.5 Hz.
             assert result.alias_df is not None
             assert_allclose(result.alias_df, 2.0 / ECHO_SPACING_S - 300.0, atol=1.0)
+            # Its temperature would be below absolute zero, so none is given.
+            assert result.alias_temperature is None
 
     def test_cold_phantom_is_not_ambiguous_on_interleaved_trains(self) -> None:
         """At 0.5 °C the single train is ambiguous; the interleaved one is not."""
@@ -1653,12 +1655,15 @@ class TestAliasAmbiguity:
             )
         )
         assert_allclose(
-            sorted([result.temperature, result.alias_temperature]),
+            sorted([result.fitted_temperature, result.alias_temperature]),
             [0.5, alternative],
             atol=0.05,
         )
         low, high = multiecho.DEFAULT_PLAUSIBLE_TEMPERATURE_RANGE
         assert low <= result.alias_temperature <= high
+        # Both candidates are plausible, so no temperature is reported.
+        assert np.isnan(result.temperature)
+        assert result.ambiguity_resolution == "withheld"
 
     @pytest.mark.parametrize("temperature", [0.5, 2.0, 5.0])
     def test_flag_fires_near_nyquist(self, temperature: float) -> None:
@@ -1892,3 +1897,223 @@ def test_bootstrap_names_are_exported() -> None:
     ):
         assert hasattr(thermometry, name)
         assert name in thermometry.__all__
+
+
+# --- Range and fit flags, and the proposed policy for ambiguous results ------------
+
+# A single 2.5 ms train at 123.2 MHz: Nyquist 200 Hz (27.8 °C) lies inside the
+# default range, so room-temperature phantoms are ambiguous (review F5).
+TRAIN_2P5_MS = 2.5e-3 + 2.5e-3 * np.arange(32)
+# Irregular echo times (no grid, so no exact alias), as in the review (F4).
+IRREGULAR_ECHO_TIMES = np.sort(1e-3 + np.random.default_rng(0).uniform(0, 0.07, 32))
+
+
+def _signal_at(temperature: float, echo_times: np.ndarray, seed: int = 0) -> np.ndarray:
+    """Return the tests' dual-resonance signal at a temperature, noise SD 0.01."""
+    return _near_nyquist_signal(temperature, NOISE_SD, seed, echo_times)
+
+
+def _mirror_temperature(temperature: float, echo_spacing: float) -> float:
+    """Return the temperature of the alias 1/ΔTE - Δf of a beat (123.2 MHz)."""
+    df = float(
+        multiecho.calculate_df_from_temperature(
+            temperature, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+    )
+    return float(
+        multiecho.calculate_temperature_from_df(
+            1.0 / echo_spacing - df, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+    )
+
+
+@pytest.mark.filterwarnings("ignore::qmri.thermometry.ThermometryResultWarning")
+class TestRangeAndFitFlags:
+    """Tests for df_at_bound and r_squared_below_threshold (review F4)."""
+
+    def test_range_that_excludes_the_truth_is_flagged(self) -> None:
+        """Range (10, 20) °C with the phantom at 25 °C returns the bound, flagged."""
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(25.0, NEAR_NYQUIST_ECHO_TIMES),
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            plausible_temperature_range=(10.0, 20.0),
+        )
+        assert_allclose(result.temperature, 20.0, atol=1e-3)
+        assert result.df_at_bound
+        assert result.r_squared_below_threshold
+        assert result.flagged
+        assert not result.alias_ambiguous
+
+    def test_in_range_fit_is_not_flagged(self) -> None:
+        """A phantom well inside the range and the band sets no flag."""
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(20.0, NEAR_NYQUIST_ECHO_TIMES),
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+        )
+        assert not result.df_at_bound
+        assert not result.r_squared_below_threshold
+        assert not result.flagged
+        assert result.fitted_temperature == result.temperature
+        assert result.candidate_temperatures is None
+        assert result.ambiguity_resolution is None
+
+    def test_flagged_result_warns(self) -> None:
+        """A flagged fit emits a ThermometryResultWarning."""
+        with pytest.warns(multiecho.ThermometryResultWarning, match="bound"):
+            multiecho.fit_multiecho_thermometry(
+                _signal_at(25.0, NEAR_NYQUIST_ECHO_TIMES),
+                NEAR_NYQUIST_ECHO_TIMES,
+                imaging_frequency_mhz=SIEMENS_3T_MHZ,
+                plausible_temperature_range=(10.0, 20.0),
+            )
+
+    @pytest.mark.parametrize("truth", [-5.0, 150.0])
+    def test_out_of_range_truth_on_irregular_times(self, truth: float) -> None:
+        """Truths outside 0-143 °C on irregular echo times give a poor fit.
+
+        The review saw -5 °C read 79.7 °C at R² 0.903 and 150 °C read 107.6 °C
+        at R² 0.919: wrong, and above the default 0.9 threshold. A stricter
+        threshold, sensible for ROI-mean signals, flags them; so does the bound
+        if the fit ends there instead.
+        """
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(truth, IRREGULAR_ECHO_TIMES),
+            IRREGULAR_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            r_squared_threshold=0.95,
+        )
+        assert abs(result.fitted_temperature - truth) > 5.0
+        assert result.flagged
+        assert result.df_at_bound or result.r_squared_below_threshold
+
+    def test_image_regions_carry_the_flags(self) -> None:
+        """The image fit sets the same flags per region, and to_dict has them."""
+        import json
+
+        signal, segmentation = _make_segmented_volume(
+            {1: 25.0}, NEAR_NYQUIST_ECHO_TIMES, SIEMENS_3T_MHZ * 1e6 / GAMMA_H
+        )
+        for method in ("regionwise", "voxelwise", "regionwise_bootstrap"):
+            _, (region,) = multiecho.fit_multiecho_thermometry_image(
+                signal,
+                segmentation,
+                NEAR_NYQUIST_ECHO_TIMES,
+                imaging_frequency_mhz=SIEMENS_3T_MHZ,
+                method=method,
+                n_bootstrap=10,
+                plausible_temperature_range=(10.0, 20.0),
+            )
+            assert region.df_at_bound, method
+            assert region.flagged, method
+            payload = json.loads(json.dumps(region.to_dict()))
+            assert payload["df_at_bound"] is True
+            assert payload["flagged"] is True
+
+
+@pytest.mark.filterwarnings("ignore::qmri.thermometry.ThermometryResultWarning")
+class TestAmbiguityPolicy:
+    """Tests for the proposed policy for ambiguous results (review F5)."""
+
+    @pytest.mark.parametrize("truth", [5.0, 10.0, 20.0])
+    def test_unresolved_ambiguity_withholds_the_temperature(self, truth: float) -> None:
+        """2.5 ms train at 3 T: both branches are plausible, so none is reported.
+
+        The review saw 5, 10 and 20 °C read 50.5, 45.5 and 35.6 °C, the other
+        branch. Both candidates are now exposed, and temperature is NaN.
+        """
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(truth, TRAIN_2P5_MS),
+            TRAIN_2P5_MS,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+        )
+        assert result.alias_ambiguous
+        assert np.isnan(result.temperature)
+        assert result.ambiguity_resolution == "withheld"
+        assert result.candidate_temperatures is not None
+        assert_allclose(
+            sorted(result.candidate_temperatures),
+            sorted([truth, _mirror_temperature(truth, 2.5e-3)]),
+            atol=0.3,
+        )
+        assert result.fitted_temperature in result.candidate_temperatures
+
+    def test_withheld_result_warns_with_both_candidates(self) -> None:
+        """The warning names both candidates and says nothing was reported."""
+        with pytest.warns(
+            multiecho.ThermometryResultWarning, match="no temperature is reported"
+        ):
+            multiecho.fit_multiecho_thermometry(
+                _signal_at(10.0, TRAIN_2P5_MS),
+                TRAIN_2P5_MS,
+                imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            )
+
+    @pytest.mark.parametrize("truth", [5.0, 10.0, 20.0])
+    def test_expected_temperature_picks_the_nearer_candidate(
+        self, truth: float
+    ) -> None:
+        """An expected 20 °C reports the true branch, still flagged."""
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(truth, TRAIN_2P5_MS),
+            TRAIN_2P5_MS,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            expected_temperature_celsius=20.0,
+        )
+        assert_allclose(result.temperature, truth, atol=0.3)
+        assert result.alias_ambiguous
+        assert result.ambiguity_resolution == "expected_temperature"
+
+    def test_range_that_excludes_the_alternative_reports_the_fit(self) -> None:
+        """On 2.16 ms at 5 °C the alternative (below 0 °C) is outside the range."""
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(5.0, NEAR_NYQUIST_ECHO_TIMES, seed=4),
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+        )
+        assert result.alias_ambiguous
+        assert result.ambiguity_resolution == "plausible_range"
+        assert result.temperature == result.fitted_temperature
+        assert result.alias_temperature is not None
+        assert result.alias_temperature < 0.0
+
+    def test_policy_switch_reverts_to_the_fitted_branch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AMBIGUOUS_RESULT_POLICY = "report_fit" restores the fitted value."""
+        monkeypatch.setattr(multiecho, "AMBIGUOUS_RESULT_POLICY", "report_fit")
+        result = multiecho.fit_multiecho_thermometry(
+            _signal_at(10.0, TRAIN_2P5_MS),
+            TRAIN_2P5_MS,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+        )
+        assert result.alias_ambiguous
+        assert result.temperature == result.fitted_temperature
+        assert result.ambiguity_resolution == "fit"
+
+    def test_image_fit_withholds_ambiguous_regions(self) -> None:
+        """A withheld region is NaN in the map and in the result."""
+        signal, segmentation = _make_segmented_volume(
+            {1: 10.0}, TRAIN_2P5_MS, SIEMENS_3T_MHZ * 1e6 / GAMMA_H
+        )
+        signal = signal + np.random.default_rng(2).normal(0, NOISE_SD, signal.shape)
+        temperature_map, (region,) = multiecho.fit_multiecho_thermometry_image(
+            signal,
+            segmentation,
+            TRAIN_2P5_MS,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+        )
+        assert region.alias_ambiguous
+        assert np.isnan(region.temperature)
+        assert np.all(np.isnan(temperature_map[segmentation == 1]))
+        assert region.candidate_temperatures is not None
+        _, (resolved,) = multiecho.fit_multiecho_thermometry_image(
+            signal,
+            segmentation,
+            TRAIN_2P5_MS,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            expected_temperature_celsius=20.0,
+        )
+        assert_allclose(resolved.temperature, 10.0, atol=0.5)
+        assert resolved.ambiguity_resolution == "expected_temperature"
