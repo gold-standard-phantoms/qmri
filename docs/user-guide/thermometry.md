@@ -127,6 +127,7 @@ class MultiEchoResult:
     r_squared: float                # Coefficient of determination
     fitted_params: NDArray          # All fitted parameters
     n_bootstrap: int | None         # Number of bootstrap samples (if used)
+    temperature_plain_sd: float | None  # Plain SD of the resamples (bootstrap only)
 ```
 
 ### Fit Quality Assessment
@@ -143,6 +144,55 @@ elif result.r_squared > 0.9:
 else:
     print("Poor fit - check data quality")
 ```
+
+### Bootstrap Uncertainty
+
+With `method="bootstrap"`, the temperature is the single fit to all echoes.
+The uncertainty comes from resampling the echoes with replacement and refitting
+each resample: it is the robust standard deviation, 1.4826 × the median absolute
+deviation (MAD), of the resample temperatures that pass the R² threshold.
+The factor 1.4826 makes the MAD consistent for the standard deviation of
+Gaussian data (Rousseeuw and Croux 1993, p. 1273). The plain standard deviation
+of the same resamples is kept in `temperature_plain_sd`.
+
+```python
+result = multiecho.fit_multiecho_thermometry(
+    signal, echo_times, magnetic_field, method="bootstrap", n_bootstrap=100
+)
+print(f"{result.temperature:.2f} ± {result.temperature_uncertainty:.2f} °C")
+print(f"plain SD of the resamples: {result.temperature_plain_sd:.2f} °C")
+```
+
+The robust spread is used because a resample can drop the echoes that pin the
+beat frequency. Its fit can then land on an alias, tens to hundreds of degrees
+away, with an R² that passes the threshold. A few such resamples move the
+mean and inflate the plain standard deviation by orders of magnitude, although
+the other resamples, and the fit to all echoes, are good. The median and the MAD
+ignore them.
+
+![Simulated single echo train: the single fit, an aliased resample, and the old
+and new bootstrap summaries](img/thermometry-bootstrap-statistic.png)
+
+*Simulated data (`scripts/thermometry_bootstrap_figure.py`): one train of 32
+echoes at 2.16 ms spacing, 15 °C at 123.2 MHz, noise SD 0.01 against a peak
+amplitude of 1.5. **A**: the fit to all echoes (blue) and the fit to one echo
+resample (orange), which lands on an alias at 169 °C; it follows the echoes
+drawn in that resample and misses the others. **B**: the 100 resample
+temperatures. Two of them are aliases (169 °C and −12 °C). The old summary,
+mean ± plain SD, gives 16.30 ± 15.59 °C; the new one, single fit ± robust SD,
+gives 15.03 ± 0.09 °C. The grey band is the true temperature ± the standard
+deviation of the fitted temperature over 500 independent noise draws (0.07 °C).*
+
+Two limits apply:
+
+- The resampling itself reflects the measurement noise; only the summary
+  statistic changes. On data with no aliased resample the robust and plain
+  spreads agree. The MAD is less efficient than the standard deviation on
+  Gaussian data (37 %, Rousseeuw and Croux 1993, p. 1273), so the robust spread
+  of 100 resamples varies a little more from one data set to the next.
+- The bootstrap measures the spread around the fit to all echoes. It cannot
+  detect that this fit is itself on the wrong frequency branch; only an
+  independent check of the temperature can.
 
 ### Segmentation-Driven Image Fitting
 
@@ -182,7 +232,7 @@ The `method` argument selects how each region is summarised:
 |--------|-----------|
 | `regionwise` | Fit the mean signal of each region once; uncertainty from the fitted Δf covariance. Fastest. |
 | `voxelwise` | Fit every voxel independently; region summary is the inverse-variance weighted mean of voxel temperatures. |
-| `regionwise_bootstrap` | Resample region voxels with replacement, fit each sample's mean signal, and summarise with the mean and standard deviation over samples passing the R² threshold. |
+| `regionwise_bootstrap` | Temperature from the fit to the region-mean signal, as for `regionwise`. Uncertainty from resampling region voxels with replacement, fitting each sample's mean signal, and taking the robust standard deviation (1.4826 × MAD) over samples passing the R² threshold; the plain standard deviation is kept in `temperature_plain_sd`. |
 
 Each entry in the returned list is a `RegionThermometryResult` with per-fit
 temperatures, uncertainties, R² values and fitted parameters, plus a
@@ -266,6 +316,8 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." MRM 64:239-248, 2010.
 
 2. Raiford, D.S., Fisk, C.L. and Becker, E.D. "Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers." Anal. Chem. 51(12):2050-2051, 1979.
+
+3. Rousseeuw, P.J. and Croux, C. "Alternatives to the median absolute deviation." J. Am. Stat. Assoc. 88(424):1273-1283, 1993. [doi:10.1080/01621459.1993.10476408](https://doi.org/10.1080/01621459.1993.10476408)
 
 ---
 

@@ -35,6 +35,11 @@ References:
            methanol and ethylene glycol nuclear magnetic resonance thermometers.
            Analytical Chemistry 51(12): 2050-2051.
            https://doi.org/10.1021/ac50048a040
+
+    .. [3] Rousseeuw, P.J. and Croux, C. (1993), Alternatives to the median
+           absolute deviation. Journal of the American Statistical Association
+           88(424): 1273-1283.
+           https://doi.org/10.1080/01621459.1993.10476408
 """
 
 from dataclasses import dataclass
@@ -75,6 +80,12 @@ _DF_UPPER_BOUND: float = 1000.0
 
 _DEFAULT_DF_GUESS: float = 100.0
 """Fallback starting value for the frequency difference (Hz)."""
+
+_MAD_TO_SD: float = 1.4826
+"""Scale factor making the median absolute deviation consistent for a Gaussian SD.
+
+Rousseeuw and Croux (1993) [3], p. 1273: "we need to set b = 1.4826".
+"""
 
 DfInitMethod = Literal["multistart", "fixed", "lombscargle"]
 """Strategy for choosing the frequency-difference starting value of the fit.
@@ -434,21 +445,52 @@ def _fit_thermometry(
     return best
 
 
+def _robust_sd(values: NDArray[np.floating]) -> float:
+    r"""Return the robust standard deviation of ``values``: 1.4826 × MAD.
+
+    The median absolute deviation about the median, scaled to be consistent
+    for the standard deviation of Gaussian data [3]:
+
+    $$\mathrm{MAD}_n = 1.4826 \; \mathrm{med}_i \, |x_i - \mathrm{med}_j \, x_j|$$
+
+    Unlike the plain standard deviation it has a 50 % breakdown point, so a
+    few resamples fitted to a wrong (aliased) frequency do not inflate it.
+
+    Args:
+        values: One-dimensional array of values.
+
+    Returns:
+        The robust standard deviation, or NaN if ``values`` is empty.
+    """
+    if values.size == 0:
+        return float("nan")
+    deviations = np.abs(values - np.median(values))
+    return _MAD_TO_SD * float(np.median(deviations))
+
+
 @dataclass(frozen=True)
 class MultiEchoResult:
     """Result of multi-echo dual-resonance thermometry fitting.
 
+    For both methods, ``temperature``, ``df``, ``r_squared`` and
+    ``fitted_params`` come from the single fit to all echoes. The methods differ
+    only in ``temperature_uncertainty``.
+
     Attributes:
         temperature: Estimated temperature in degrees Celsius.
         temperature_uncertainty: Uncertainty in temperature (°C).
-            For single fits, from covariance matrix.
-            For bootstrap fits, from standard deviation of bootstrap samples.
+            For single fits, from the covariance matrix.
+            For bootstrap fits, the robust standard deviation (1.4826 × the
+            median absolute deviation) of the resample temperatures that pass
+            the R² threshold.
         df: Fitted frequency difference in Hz.
         r_squared: Coefficient of determination (R²) of the fit.
-            For bootstrap, this is the mean R² across samples.
         fitted_params: Fitted parameters [A1, A2, R2*1, R2*2, df, dphi_deg].
-            For bootstrap, these are the mean parameters.
         n_bootstrap: Number of bootstrap samples (None for single fit).
+        temperature_plain_sd: Plain standard deviation of the resample
+            temperatures that pass the R² threshold (°C), for comparison with
+            ``temperature_uncertainty``. A few aliased resamples can inflate it
+            by orders of magnitude. None for single fit.
     """
 
     temperature: float
@@ -457,6 +499,7 @@ class MultiEchoResult:
     r_squared: float
     fitted_params: NDArray[np.floating]
     n_bootstrap: int | None = None
+    temperature_plain_sd: float | None = None
 
 
 def fit_multiecho_thermometry(
@@ -480,11 +523,16 @@ def fit_multiecho_thermometry(
         magnetic_field_tesla: Magnetic field strength in Tesla.
         method: Fitting method. Options:
             - "single": Single least-squares fit (default).
-            - "bootstrap": Bootstrap resampling for uncertainty estimation.
+            - "bootstrap": the single fit gives the temperature; the echoes are
+              resampled with replacement and refitted, and the uncertainty is
+              the robust standard deviation (1.4826 × MAD) of the resample
+              temperatures. The plain standard deviation is kept in
+              ``temperature_plain_sd``.
         n_bootstrap: Number of bootstrap samples (default 100).
             Only used when method="bootstrap".
         r_squared_threshold: Minimum R² for accepting a fit (default 0.9).
-            For bootstrap, samples below threshold are excluded.
+            For bootstrap, resamples below threshold are excluded from the
+            spread.
         df_init: Frequency starting-value strategy — ``"multistart"`` (default),
             ``"fixed"`` or ``"lombscargle"``. See :data:`DfInitMethod`.
 
@@ -566,12 +614,16 @@ def fit_multiecho_thermometry(
         )
 
     elif method == "bootstrap":
+        # The value is the single fit to all echoes; the resamples give only
+        # the spread.
+        popt_all, _, r_squared_all = _fit_thermometry(echo_times, signal, df_init)
+        df_all = float(popt_all[4])
+
         rng = np.random.default_rng(seed=RANDOM_SEED)
         n_points = len(signal)
 
         temperatures_list: list[float] = []
         r_squared_list: list[float] = []
-        fitted_params_list: list[NDArray[np.floating]] = []
 
         for _ in range(n_bootstrap):
             # Resample with replacement
@@ -594,35 +646,32 @@ def fit_multiecho_thermometry(
 
             temperatures_list.append(temp)
             r_squared_list.append(r_squared_val)
-            fitted_params_list.append(popt)
 
         temperatures = np.array(temperatures_list)
         r_squared_values = np.array(r_squared_list)
-        fitted_params_arr = np.array(fitted_params_list)
 
         # Filter by R² threshold
-        good_fits = r_squared_values >= r_squared_threshold
+        accepted = temperatures[r_squared_values >= r_squared_threshold]
 
-        if np.any(good_fits):
-            mean_temperature = float(np.mean(temperatures[good_fits]))
-            temp_uncertainty = float(np.std(temperatures[good_fits]))
-            mean_r_squared = float(np.mean(r_squared_values[good_fits]))
-            mean_params = np.mean(fitted_params_arr[good_fits], axis=0)
-            mean_df = float(mean_params[4])
+        # A few resamples can land on an aliased frequency tens to hundreds of
+        # degrees away; the robust SD ignores them, the plain SD does not.
+        if accepted.size > 0:
+            temp_uncertainty = _robust_sd(accepted)
+            plain_sd = float(np.std(accepted))
         else:
-            mean_temperature = np.nan
             temp_uncertainty = np.nan
-            mean_r_squared = np.nan
-            mean_params = np.array([np.nan] * 6)
-            mean_df = np.nan
+            plain_sd = np.nan
 
         return MultiEchoResult(
-            temperature=mean_temperature,
+            temperature=float(
+                calculate_temperature_from_df(df_all, magnetic_field_tesla)
+            ),
             temperature_uncertainty=temp_uncertainty,
-            df=mean_df,
-            r_squared=mean_r_squared,
-            fitted_params=mean_params,
+            df=df_all,
+            r_squared=r_squared_all,
+            fitted_params=popt_all,
             n_bootstrap=n_bootstrap,
+            temperature_plain_sd=plain_sd,
         )
 
 
@@ -648,10 +697,13 @@ class RegionThermometryResult:
         region_size: Number of voxels in the region.
         temperature: Representative region temperature in °C. For ``voxelwise``
             this is the inverse-variance weighted mean of voxel temperatures; for
-            the region methods it is the temperature of the (mean-signal) fit, or
-            the mean across bootstrap samples passing the R² threshold.
+            the region methods it is the temperature of the fit to the
+            region-mean signal.
         temperature_uncertainty: Standard uncertainty (coverage factor
-            ``coverage_factor``) of ``temperature`` in °C.
+            ``coverage_factor``) of ``temperature`` in °C. For
+            ``regionwise_bootstrap`` this is the robust standard deviation
+            (1.4826 × MAD) of the bootstrap temperatures passing the R²
+            threshold.
         coverage_factor: Coverage factor k for ``temperature_uncertainty`` (k=1).
         temperature_values: Temperature estimate from each individual fit (°C).
         temperature_uncertainty_values: Per-fit standard uncertainty in °C,
@@ -661,6 +713,10 @@ class RegionThermometryResult:
         mean_fitted_params: Mean of ``fitted_params`` over fits passing the R²
             threshold, shape ``(6,)`` (NaN if no fit passes).
         signal_values: Signal values fed to each fit, shape ``(n_fits, n_echoes)``.
+        temperature_plain_sd: For ``regionwise_bootstrap``, the plain standard
+            deviation of the bootstrap temperatures passing the R² threshold
+            (°C), for comparison with ``temperature_uncertainty``. None for the
+            other methods.
     """
 
     region_id: int
@@ -674,6 +730,7 @@ class RegionThermometryResult:
     fitted_params: NDArray[np.floating]
     mean_fitted_params: NDArray[np.floating]
     signal_values: NDArray[np.floating]
+    temperature_plain_sd: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serialisable dictionary of the region results."""
@@ -693,6 +750,7 @@ class RegionThermometryResult:
             "fitted_params": self.fitted_params.tolist(),
             "signal_values": self.signal_values.tolist(),
             "r_squared": self.r_squared.tolist(),
+            "temperature_plain_sd": self.temperature_plain_sd,
         }
 
 
@@ -730,9 +788,11 @@ def fit_multiecho_thermometry_image(
               Uncertainty comes from the fitted Δf covariance.
             - ``"voxelwise"``: fit each voxel independently; the region summary
               is an inverse-variance weighted mean of voxel temperatures.
-            - ``"regionwise_bootstrap"``: resample region voxels with
-              replacement, fit each sample's mean signal, and summarise with the
-              mean and standard deviation over samples with $R^2 \geq$
+            - ``"regionwise_bootstrap"``: the temperature is the fit to the
+              region-mean signal, as for ``"regionwise"``. The uncertainty
+              comes from resampling region voxels with replacement, fitting
+              each sample's mean signal, and taking the robust standard
+              deviation (1.4826 × MAD) over samples with $R^2 \geq$
               ``r_squared_threshold``.
         n_bootstrap: Number of bootstrap samples (``regionwise_bootstrap`` only).
         r_squared_threshold: Minimum R² for a fit to contribute to
@@ -804,6 +864,7 @@ def fit_multiecho_thermometry_image(
 
         region_temperature: float = float("nan")
         region_uncertainty: float = float("nan")
+        region_plain_sd: float | None = None
 
         if method == "regionwise":
             region_signal = np.array(
@@ -870,6 +931,13 @@ def fit_multiecho_thermometry_image(
             )
 
         else:  # regionwise_bootstrap
+            # The value is the fit to the region-mean signal; the resamples
+            # give only the spread.
+            full_region_signal = np.mean(signal[region_mask], axis=0)
+            popt_full, _, _ = _fit_thermometry(echo_times, full_region_signal, df_init)
+            region_temperature = float(
+                calculate_temperature_from_df(float(popt_full[4]), magnetic_field_tesla)
+            )
             rng = np.random.default_rng(seed=RANDOM_SEED)
             flat_signal = signal.reshape(-1, n_echoes)
             region_flat_indices = np.where(region_mask.flatten())[0]
@@ -899,8 +967,8 @@ def fit_multiecho_thermometry_image(
             r_squared_arr = np.array(r_squared_list)
             passing = r_squared_arr >= r_squared_threshold
             if np.any(passing):
-                region_temperature = float(np.mean(temperature_values[passing]))
-                region_uncertainty = float(np.std(temperature_values[passing]))
+                region_uncertainty = _robust_sd(temperature_values[passing])
+                region_plain_sd = float(np.std(temperature_values[passing]))
             temperature_map[region_mask] = region_temperature
 
         r_squared = np.array(r_squared_list)
@@ -924,6 +992,7 @@ def fit_multiecho_thermometry_image(
                 fitted_params=fitted_params,
                 mean_fitted_params=mean_fitted_params,
                 signal_values=np.array(signal_values_list),
+                temperature_plain_sd=region_plain_sd,
             )
         )
 

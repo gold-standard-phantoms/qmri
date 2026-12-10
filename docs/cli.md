@@ -251,9 +251,10 @@ qmri thermometry multiecho INPUT_NIFTI... -e ECHO_TIMES -s SEGMENTATION -o OUTPU
   comes from the fitted frequency-difference covariance.
 - **voxelwise**: Fit each voxel independently; the region summary is an
   inverse-variance weighted mean of the voxel temperatures.
-- **regionwise_bootstrap**: Resample region voxels with replacement, fit each
-  sample's mean signal, and summarise with the mean and standard deviation over
-  samples passing the R² threshold.
+- **regionwise_bootstrap**: Report the fit to the region-mean signal, as for
+  regionwise. The uncertainty comes from resampling region voxels with
+  replacement, fitting each sample's mean signal, and taking the robust standard
+  deviation (1.4826 × MAD) over samples passing the R² threshold.
 
 #### Frequency Starting Values (`--df-init`)
 
