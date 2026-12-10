@@ -244,7 +244,13 @@ The frequency difference $\Delta f_{12}$ is related to temperature through a sub
 
 ### Temperature-Frequency Relationship for Ethylene Glycol
 
-For ethylene glycol, the temperature-frequency relationship is:
+For ethylene glycol, the temperature-frequency relationship is that of Ammann et al. [7]:
+
+$$
+T[\mathrm{K}] = 466.5 - 102.00 \cdot \Delta\delta, \qquad 273 \le T \le 416\ \mathrm{K}
+$$
+
+where $\Delta\delta$ is the chemical-shift difference between the hydroxyl and methylene resonances in ppm. Since 466.5 K = 193.35 °C and $\Delta\delta = 10^6 \cdot |\Delta f_{12}| / (\gamma B_0)$, it is the same relation as the form given by Sprinkhuizen et al. [6] (Eq. 2), which qmri uses:
 
 $$
 T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f_{12}|}{\gamma \cdot B_0}
@@ -261,6 +267,8 @@ The inverse relationship gives frequency from temperature:
 $$
 \Delta f_{12} = \frac{(193.35 - T) \cdot \gamma \cdot B_0}{1.02 \times 10^8}
 $$
+
+Limits of the calibration: Ammann et al. give no uncertainty for the coefficients and do not state the sample composition (neat or diluted glycol, or its water content). An independent calibration by Van Geet [8], $T = 466.0 - 1.694\,|\Delta\nu|$ with $\Delta\nu$ in Hz on a 60 MHz spectrometer over 310-410 K, does not state it either. Ethylene glycol is hygroscopic, and we have no source for the effect of water content on the relation, so the error for a phantom whose glycol has taken up water is unknown.
 
 ### Temperature Uncertainty
 
@@ -285,7 +293,9 @@ For regionwise analysis with multiple voxels, bootstrap resampling can estimate 
 
 1. Repeatedly sampling voxels within a region with replacement
 2. Fitting the mean signal of each sample
-3. Computing the standard deviation of fitted temperatures
+3. Computing 1.4826 × the median absolute deviation of the fitted temperatures, which is consistent for a normal standard deviation [12]
+
+For a single signal, the uncertainty comes from a residual bootstrap over the fixed echo times: centred residuals are resampled with the design held fixed [9] (a linear-model result, which qmri applies to this nonlinear fit), after dividing each by $\sqrt{1 - h}$ for its leverage $h$ [10]. The wild option keeps each residual at its own echo and multiplies it by a random sign [10, 11], which tolerates noise whose spread changes along the echo train.
 
 ### Comparison: PRF vs Multi-Echo Methods
 
@@ -310,6 +320,16 @@ For regionwise analysis with multiple voxels, bootstrap resampling can estimate 
 
 5. Denis de Senneville B, Quesson B, Moonen CT. Magnetic resonance temperature imaging. *International Journal of Hyperthermia*. 2005;21(6):515-531.
 
-6. Sprinkhuizen SM, Bakker CJG, Bartels LW. Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images. *Magnetic Resonance in Medicine*. 2010;64:239-248.
+6. Sprinkhuizen SM, Bakker CJG, Bartels LW. Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images. *Magnetic Resonance in Medicine*. 2010;64:239-248. doi:10.1002/mrm.22429.
 
-7. Raiford DS, Fisk CL, Becker ED. Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers. *Analytical Chemistry*. 1979;51(12):2050-2051.
+7. Ammann C, Meier P, Merbach AE. A simple multinuclear NMR thermometer. *Journal of Magnetic Resonance*. 1982;46:319-321. doi:10.1016/0022-2364(82)90147-0. It cites Raiford DS, Fisk CL, Becker ED, *Anal Chem* 1979;51:2050-2051, among earlier calibrations; that earlier calibration has not been checked here.
+
+8. Van Geet AL. Calibration of the methanol and glycol nuclear magnetic resonance thermometers with a static thermistor probe. *Analytical Chemistry*. 1968;40(14):2227-2229. doi:10.1021/ac50158a064.
+
+9. Freedman DA. Bootstrapping regression models. *Annals of Statistics*. 1981;9(6):1218-1228. doi:10.1214/aos/1176345638.
+
+10. Wu CFJ. Jackknife, bootstrap and other resampling methods in regression analysis. *Annals of Statistics*. 1986;14(4):1261-1295. doi:10.1214/aos/1176350142.
+
+11. Mammen E. Bootstrap and wild bootstrap for high dimensional linear models. *Annals of Statistics*. 1993;21(1):255-285. doi:10.1214/aos/1176349025. Names the wild bootstrap; qmri uses Rademacher (±1) weights (Cameron AC, Gelbach JB, Miller DL, *Rev Econ Stat* 2008;90(3):414-427), not Mammen's two-point weights.
+
+12. Rousseeuw PJ, Croux C. Alternatives to the median absolute deviation. *Journal of the American Statistical Association*. 1993;88(424):1273-1283. doi:10.1080/01621459.1993.10476408.
