@@ -152,6 +152,11 @@ set (2025-10-17), passing the nominal 3.0 T read the ethylene glycol 18.9 °C
 against 12.6 °C with the centre frequency. That 6 °C gap is an observed example;
 the error depends on the scanner and the temperature.
 
+<figure markdown="span">
+  ![Temperature error against the assumed field, and an observed UK Biobank example](img/thermometry-b0-error.png)
+  <figcaption>With the true centre frequency at 123.2 MHz (f0/γ = 2.894 T), converting with the nominal 3.0 T reads the phantom 4.7–6.9 °C warm across 0–60 °C (A), in line with the 6.3 °C gap seen on one UK Biobank data set (B).</figcaption>
+</figure>
+
 ```python
 result = multiecho.fit_multiecho_thermometry(
     signal, echo_times, imaging_frequency_mhz=123.2, method="bootstrap"
@@ -183,6 +188,11 @@ The echoes themselves are not resampled. The beat often sits close to the
 Nyquist frequency of the echo train (about 216 Hz at a Siemens 3 T, against
 231 Hz for 32 echoes at 2.16 ms spacing), so a resample that drops the echoes
 pinning the beat can fit an aliased frequency with an R² near 1.
+
+<figure markdown="span">
+  ![Bootstrap resample temperatures from echo resampling and from the residual bootstrap, and an echo resample that admits an alias](img/thermometry-bootstrap-before-after.png)
+  <figcaption>For one noisy 15 °C signal, one of 200 echo resamples landed on the alias at −11.7 °C with R² 0.998 and inflated the former SD to 1.89 °C, while the residual bootstrap's robust SD of 0.092 °C matches the 0.081 °C spread over 200 noise realisations (A); dropping the odd echoes leaves a 180 °C beat that fits the retained echoes as well as the truth but not the dropped ones (B).</figcaption>
+</figure>
 
 !!! warning "Uniform echo spacing cannot tell Δf from 1/ΔTE − Δf"
     With evenly spaced echoes, a beat at Δf and one at 1/ΔTE − Δf give the
