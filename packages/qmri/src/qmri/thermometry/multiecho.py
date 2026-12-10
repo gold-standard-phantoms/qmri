@@ -21,7 +21,11 @@ Theory:
     - $\Delta f_{12}$ is the frequency difference between the peaks (Hz)
     - $\Delta\phi_{12}$ is the initial phase difference (radians)
 
-    For ethylene glycol, the frequency difference is related to temperature by:
+    For ethylene glycol, the frequency difference is related to temperature by
+    the calibration of Ammann et al. [2], $T(K) = 466.5 - 102.00\,\Delta\delta$
+    with $\Delta\delta$ in ppm, which they give for 273-416 K. In the form of
+    Sprinkhuizen et al. [1] (their Eq. 2), with $\gamma B_0$ the proton
+    frequency in Hz:
 
     $$T[°C] = 193.35 - 1.02 \times 10^8 \cdot \frac{|\Delta f_{12}|}{\gamma B_0}$$
 
@@ -31,10 +35,9 @@ References:
            magnitude images. Magn. Reson. Med., 64: 239-248.
            https://doi.org/10.1002/mrm.22429
 
-    .. [2] Raiford, D.S., Fisk, C.L. and Becker, E.D. (1979), Calibration of
-           methanol and ethylene glycol nuclear magnetic resonance thermometers.
-           Analytical Chemistry 51(12): 2050-2051.
-           https://doi.org/10.1021/ac50048a040
+    .. [2] Ammann, C., Meier, P. and Merbach, A.E. (1982), A simple
+           multinuclear NMR thermometer. J. Magn. Reson., 46: 319-321.
+           https://doi.org/10.1016/0022-2364(82)90147-0
 """
 
 from dataclasses import dataclass
@@ -156,7 +159,9 @@ def calculate_df_from_temperature(
 ) -> float | NDArray[np.floating]:
     r"""Calculate frequency difference from temperature for ethylene glycol.
 
-    Uses the empirical relationship:
+    Uses the ethylene glycol calibration of Ammann, Meier and Merbach (1982),
+    given for 273-416 K, in the form of Sprinkhuizen et al. (2010), Eq. 2,
+    inverted:
 
     $$\Delta f = \frac{(193.35 - T) \cdot \gamma \cdot B_0}{1.02 \times 10^8}$$
 
@@ -188,7 +193,8 @@ def calculate_temperature_from_df(
 ) -> float | NDArray[np.floating]:
     r"""Calculate temperature from frequency difference for ethylene glycol.
 
-    Uses the empirical relationship:
+    Uses the ethylene glycol calibration of Ammann, Meier and Merbach (1982),
+    given for 273-416 K, in the form of Sprinkhuizen et al. (2010), Eq. 2:
 
     $$T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f|}{\gamma \cdot B_0}$$
 

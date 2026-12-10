@@ -244,7 +244,13 @@ The frequency difference $\Delta f_{12}$ is related to temperature through a sub
 
 ### Temperature-Frequency Relationship for Ethylene Glycol
 
-For ethylene glycol, the temperature-frequency relationship is:
+For ethylene glycol, qmri uses the calibration of Ammann et al. [7]:
+
+$$
+T(K) = 466.5 - 102.00 \, \Delta\delta
+$$
+
+where $\Delta\delta$ is the chemical-shift difference between the OH and CH₂ resonances in ppm. Ammann et al. give it for 273–416 K (about 0–143 °C). Writing $\Delta\delta = 10^6 \, |\Delta f_{12}| / (\gamma B_0)$ and converting to degrees Celsius gives the form of Sprinkhuizen et al. [6] (their Eq. 2):
 
 $$
 T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f_{12}|}{\gamma \cdot B_0}
@@ -312,4 +318,4 @@ For regionwise analysis with multiple voxels, bootstrap resampling can estimate 
 
 6. Sprinkhuizen SM, Bakker CJG, Bartels LW. Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images. *Magnetic Resonance in Medicine*. 2010;64:239-248.
 
-7. Raiford DS, Fisk CL, Becker ED. Calibration of methanol and ethylene glycol nuclear magnetic resonance thermometers. *Analytical Chemistry*. 1979;51(12):2050-2051.
+7. Ammann C, Meier P, Merbach AE. A simple multinuclear NMR thermometer. *Journal of Magnetic Resonance*. 1982;46(2):319-321. doi:10.1016/0022-2364(82)90147-0
