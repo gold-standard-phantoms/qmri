@@ -62,6 +62,11 @@ class MultiEchoThermometryReport:
             ``regionwise_bootstrap``).
         echo_times: All echo times in seconds, concatenated and sorted ascending.
         regions: Per-region results, one per non-empty segmentation label.
+            Each region's ``temperature_uncertainty`` (in the JSON report,
+            ``[value, coverage_factor]``) is the fit (statistical) component
+            only, not the uncertainty of the phantom temperature: it excludes
+            the calibration relation, the centre frequency, partial volume and
+            the glycol's water content.
         acquisition_date_time: Acquisition date/time string per input image
             (``"Unknown"`` when no sidecar metadata was found).
         processing_date: Local date/time the pipeline finished.

@@ -286,6 +286,11 @@ from a JSON sidecar next to the first input image, using `ImagingFrequency`
 field: a Siemens "3 T" scanner runs at about 2.89 T (about 123.2 MHz), and on one
 UK Biobank data set the nominal 3.0 T read ethylene glycol about 6 °C warm.
 
+The ± uncertainty is the fit (statistical) component only. It excludes the
+uncertainty of the calibration relation, the centre frequency, partial volume and
+the glycol's water content, so it is not the uncertainty of the phantom
+temperature (see the [thermometry user guide](user-guide/thermometry.md)).
+
 #### Output
 
 - A temperature-map NIfTI (°C) co-located with the segmentation.

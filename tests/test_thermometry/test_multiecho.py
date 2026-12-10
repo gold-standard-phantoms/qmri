@@ -1215,3 +1215,166 @@ class TestRegionwiseBootstrap:
         assert "temperature_uncertainty_sd" in payload
         assert "bootstrap_rejected_fraction" in payload
         assert regionwise.temperature_uncertainty_sd is None
+
+
+class TestBootstrapDiagnostics:
+    """Tests for the bootstrap spread flag and the model-error behaviour."""
+
+    def test_spread_flag_is_clear_on_well_behaved_data(self) -> None:
+        """Robust and plain SDs agree and nothing is rejected: no flag."""
+        params = _near_nyquist_params()
+        clean = multiecho.thermometry_signal_model(NEAR_NYQUIST_ECHO_TIMES, *params)
+        signal = clean + np.random.default_rng(101).normal(0, NOISE_SD, clean.shape)
+        result = multiecho.fit_multiecho_thermometry(
+            signal,
+            NEAR_NYQUIST_ECHO_TIMES,
+            imaging_frequency_mhz=SIEMENS_3T_MHZ,
+            method="bootstrap",
+            n_bootstrap=50,
+        )
+        assert result.bootstrap_spread_flag is False
+        single = multiecho.fit_multiecho_thermometry(
+            signal, NEAR_NYQUIST_ECHO_TIMES, imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+        assert single.bootstrap_spread_flag is None
+
+    def test_spread_flag_catches_a_tail(self) -> None:
+        """A tail of aliased resamples inflates the plain SD and sets the flag."""
+        rng = np.random.default_rng(5)
+        bulk = 15.0 + rng.normal(0, 0.1, 95)
+        tail = np.full(5, -11.6)
+        temperatures = np.concatenate([bulk, tail])
+        r_squared = np.full(temperatures.shape, 0.999)
+        summary = multiecho._summarise_bootstrap(temperatures, r_squared, 0.9)
+        assert summary.sd > multiecho.BOOTSTRAP_SD_RATIO_LIMIT * summary.robust_sd
+        assert summary.spread_flag
+
+    def test_spread_flag_catches_rejections(self) -> None:
+        """More than BOOTSTRAP_REJECTED_LIMIT rejected sets the flag."""
+        temperatures = 15.0 + np.random.default_rng(6).normal(0, 0.1, 100)
+        r_squared = np.full(temperatures.shape, 0.999)
+        r_squared[:20] = 0.5
+        summary = multiecho._summarise_bootstrap(temperatures, r_squared, 0.9)
+        assert_allclose(summary.rejected_fraction, 0.2)
+        assert summary.spread_flag
+        none_kept = multiecho._summarise_bootstrap(
+            temperatures, np.zeros_like(r_squared), 0.9
+        )
+        assert none_kept.spread_flag
+
+    def test_misspecified_model_inflates_bootstrap_spread(self) -> None:
+        """Under model error the residual bootstrap counts the misfit as noise.
+
+        Pins the documented behaviour: with a Gaussian (inhomogeneous-field)
+        decay envelope, which the model does not describe, and the same noise
+        draw, the reported spread is several times that of the correct model.
+        The real spread of the estimate is about the same in both cases
+        (``scripts/thermometry_model_error.py``), so the inflation is misfit.
+        """
+        t = NEAR_NYQUIST_ECHO_TIMES
+        params = _near_nyquist_params()
+        noise = np.random.default_rng(1).normal(0, NOISE_SD, t.shape)
+        correct = multiecho.thermometry_signal_model(t, *params)
+        beat = np.exp(1j * (2 * np.pi * params[4] * t + np.deg2rad(params[5])))
+        misspecified = np.abs(np.exp(-((t / 0.04) ** 2)) * (1.0 + 0.5 * beat))
+        common = {
+            "imaging_frequency_mhz": SIEMENS_3T_MHZ,
+            "method": "bootstrap",
+            "n_bootstrap": 50,
+        }
+        right = multiecho.fit_multiecho_thermometry(
+            correct + noise,
+            t,
+            **common,  # type: ignore[arg-type]
+        )
+        wrong = multiecho.fit_multiecho_thermometry(
+            misspecified + noise,
+            t,
+            **common,  # type: ignore[arg-type]
+        )
+        assert wrong.temperature_uncertainty > 4 * right.temperature_uncertainty
+
+
+class TestInputValidation:
+    """Tests for the input checks of the fit functions."""
+
+    @pytest.mark.filterwarnings("ignore::scipy.optimize.OptimizeWarning")
+    def test_too_few_echoes_raise(self) -> None:
+        """Fewer than six echoes (seven for the bootstrap) raise ValueError."""
+        params = _near_nyquist_params()
+        t = NEAR_NYQUIST_ECHO_TIMES
+        signal = multiecho.thermometry_signal_model(t, *params)
+        with pytest.raises(ValueError, match="At least 6 echoes"):
+            multiecho.fit_multiecho_thermometry(
+                signal[:1], t[:1], imaging_frequency_mhz=SIEMENS_3T_MHZ
+            )
+        with pytest.raises(ValueError, match="At least 7 echoes"):
+            multiecho.fit_multiecho_thermometry(
+                signal[:6],
+                t[:6],
+                imaging_frequency_mhz=SIEMENS_3T_MHZ,
+                method="bootstrap",
+            )
+        # Six echoes are enough for a single fit.
+        multiecho.fit_multiecho_thermometry(
+            signal[:6], t[:6], imaging_frequency_mhz=SIEMENS_3T_MHZ
+        )
+
+    def test_non_finite_inputs_raise(self) -> None:
+        """NaN echo times or signal values raise a clear ValueError."""
+        params = _near_nyquist_params()
+        t = NEAR_NYQUIST_ECHO_TIMES.copy()
+        signal = multiecho.thermometry_signal_model(t, *params)
+        bad_times = t.copy()
+        bad_times[3] = np.nan
+        with pytest.raises(ValueError, match="echo_times contains non-finite"):
+            multiecho.fit_multiecho_thermometry(
+                signal, bad_times, imaging_frequency_mhz=SIEMENS_3T_MHZ
+            )
+        bad_signal = signal.copy()
+        bad_signal[3] = np.nan
+        with pytest.raises(ValueError, match="signal contains non-finite"):
+            multiecho.fit_multiecho_thermometry(
+                bad_signal, t, imaging_frequency_mhz=SIEMENS_3T_MHZ
+            )
+
+    def test_image_fit_survives_a_bad_voxel(self) -> None:
+        """A NaN voxel gives NaN for that fit and does not abort the image fit."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        signal, segmentation = _make_segmented_volume({1: 30.0}, echo_times, 3.0)
+        voxel = tuple(int(i) for i in np.argwhere(segmentation == 1)[0])
+        signal[voxel][5] = np.nan
+
+        _, (voxelwise,) = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, 3.0, method="voxelwise"
+        )
+        assert np.count_nonzero(np.isnan(voxelwise.temperature_values)) == 1
+        assert_allclose(voxelwise.temperature, 30.0, atol=0.5)
+
+        _, (regionwise,) = multiecho.fit_multiecho_thermometry_image(
+            signal, segmentation, echo_times, 3.0, method="regionwise"
+        )
+        assert np.isnan(regionwise.temperature)
+
+        bad_times = echo_times.copy()
+        bad_times[0] = np.nan
+        with pytest.raises(ValueError, match="echo_times contains non-finite"):
+            multiecho.fit_multiecho_thermometry_image(
+                signal, segmentation, bad_times, 3.0
+            )
+
+
+def test_bootstrap_names_are_exported() -> None:
+    """The bootstrap constants and scheme type are re-exported by the package."""
+    from qmri import thermometry
+
+    for name in (
+        "BOOTSTRAP_REJECTED_LIMIT",
+        "BOOTSTRAP_SD_RATIO_LIMIT",
+        "MAD_TO_SD",
+        "MIN_ECHOES_BOOTSTRAP",
+        "MIN_ECHOES_FIT",
+        "BootstrapScheme",
+    ):
+        assert hasattr(thermometry, name)
+        assert name in thermometry.__all__

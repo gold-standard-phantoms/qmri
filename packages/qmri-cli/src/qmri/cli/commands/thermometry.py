@@ -61,7 +61,11 @@ def thermometry() -> None:
     "--n-bootstrap",
     type=int,
     default=100,
-    help="Number of bootstrap iterations (regionwise_bootstrap only).",
+    help=(
+        "Number of bootstrap iterations (regionwise_bootstrap only). The "
+        "reported spread has a sampling error of about ±12 % at 100 and ±6 % "
+        "at 400."
+    ),
 )
 @click.option(
     "--df-init",
@@ -123,6 +127,11 @@ def multiecho(
     ``ImagingFrequency`` is preferred: ``MagneticFieldStrength`` and a nominal
     ``--field-strength 3.0`` can read ethylene glycol several degrees warm.
 
+    The ± value printed and written to the report is the fit (statistical)
+    component of the uncertainty only. It excludes the calibration relation,
+    the centre frequency, partial volume and the glycol's water content, so it
+    is not the uncertainty of the phantom temperature.
+
     \b
     Examples:
         # Single multi-echo image, region-wise fit
@@ -173,10 +182,18 @@ def multiecho(
         console.print(f"[green]Saved temperature map to:[/] {report.output_file}")
 
     console.print()
-    console.print("[bold]Per-region temperature:[/]")
+    console.print(
+        "[bold]Per-region temperature[/] (± is the fit component of the "
+        "uncertainty only):"
+    )
     for region in report.regions:
         console.print(
             f"  region {region.region_id}: "
             f"{region.temperature:.2f} ± {region.temperature_uncertainty:.2f} °C "
             f"({region.region_size} voxels)"
         )
+        if region.bootstrap_spread_flag:
+            console.print(
+                f"  [yellow]region {region.region_id}: the bootstrap spread "
+                "has a tail or many rejected resamples; inspect the report.[/]"
+            )

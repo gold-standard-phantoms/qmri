@@ -102,7 +102,7 @@ plt.show()
 The calibration is specific to ethylene glycol. It is the relation of Ammann et
 al. (reference 2), T(K) = 466.5 − 102.00·Δδ with Δδ the chemical-shift
 difference in ppm, stated for 273–416 K. qmri uses it in the form of
-Sprinkhuizen et al. (reference 1, Eq. 2), T[°C] = 193.35 − 1.02 × 10⁸ · Δf / f₀,
+Sprinkhuizen et al. (reference 1, Eq. 2), T[°C] = 193.35 − 1.02 × 10⁸ · |Δf| / f₀,
 which is the same relation in °C and Hz. Neither Ammann et al. nor the
 independent calibration of Van Geet (reference 4) states the sample
 composition or water content. Ethylene glycol is hygroscopic (reference 3),
@@ -130,7 +130,7 @@ print(f"Recovered temperature: {recovered_temp:.1f}°C")
 @dataclass(frozen=True)
 class MultiEchoResult:
     temperature: float              # Fitted temperature in °C
-    temperature_uncertainty: float  # Uncertainty in °C
+    temperature_uncertainty: float  # fit (statistical) component only, °C
     df: float                       # Fitted frequency difference in Hz
     r_squared: float                # Coefficient of determination
     fitted_params: NDArray          # All fitted parameters
@@ -139,7 +139,32 @@ class MultiEchoResult:
     temperature_uncertainty_sd: float | None    # plain SD of bootstrap temperatures
     bootstrap_rejected_fraction: float | None   # fraction below the R² threshold
     bootstrap_temperatures: NDArray | None      # accepted bootstrap temperatures
+    bootstrap_spread_flag: bool | None          # tail or rejections: inspect
 ```
+
+### What the Uncertainty Covers
+
+`temperature_uncertainty` is the **fit (statistical) component** of the
+uncertainty only: the spread of the temperature caused by noise in the fitted
+signal, from the fit covariance or the bootstrap. In the terms of the GUM (reference 12, JCGM
+100:2008) it is a Type A evaluation (2.3.2, 4.2) of one component, not the
+combined standard uncertainty of the temperature (2.3.4, 7.2.1). It leaves out:
+
+- the uncertainty of the calibration relation itself. Ammann et al.
+  (reference 2) give none for their coefficients; their ±0.5 K is agreement
+  with Van Geet's results, not an uncertainty;
+- the uncertainty of the centre frequency f₀ (`ImagingFrequency`), or of the
+  field strength when B0 is passed;
+- partial volume, and any signal in the region other than the two glycol
+  resonances;
+- the water content of the glycol, whose effect is unknown (see above).
+
+Under model error the bootstrap value also contains the misfit, and it does not
+estimate the bias (see Bootstrap Uncertainty). A combined uncertainty for a
+reported phantom temperature needs a budget that adds these components. That
+budget belongs to the application that reports the temperature, for example a
+phantom QA pipeline, not to the fit. Do not quote `temperature_uncertainty`
+as the uncertainty of the phantom temperature.
 
 ### Field Strength and Centre Frequency
 
@@ -174,24 +199,68 @@ R² threshold, a standard deviation that is robust to outliers (1.4826 makes the
 MAD consistent for a normal standard deviation; reference 11). The plain standard
 deviation and the fraction of rejected resamples are also reported.
 `bootstrap_scheme="wild"` multiplies each echo's residual by a random sign
-instead, which tolerates noise whose spread changes along the echo train.
+instead, which tolerates noise whose spread changes along the echo train. Random
+signs assume the noise at each echo is symmetric about zero (reference 9,
+§7(i)); magnitude noise near the noise floor (Rician) is not.
+
+The robust value is reported because it ignores a small tail of resamples on
+another alias branch. The GUM Monte Carlo supplement (reference 13, 7.6) would
+take the plain standard deviation. The two agree for a Gaussian bulk, so
+`bootstrap_spread_flag` is set when the plain SD is more than 1.5 times the
+robust one, when more than 10 % of resamples were rejected, or when none was
+accepted; then look at `bootstrap_temperatures`.
+
+The reported spread has its own sampling error. The MAD has 37 % Gaussian
+efficiency (reference 11), so at the default `n_bootstrap=100` the spread is
+uncertain by about ±12 % (1σ), and by about ±6 % at 400.
 
 Resampling centred residuals with the design held fixed is Freedman's
 bootstrap for the regression model (reference 8; see also 5 and 6). Freedman
-treats linear models; applying it to this nonlinear fit is our extension. The
-leverage adjustment, dividing each residual by √(1 − h), follows references 5
-and 9. The wild scheme is Wu's resampling (reference 9, §7), later named the
-wild bootstrap by Mammen (reference 10); its Rademacher (±1) weights follow
-Cameron et al. (reference 7), not Mammen's two-point weights.
+treats linear models with p fixed and n large; applying it to this nonlinear
+fit, with n = 32 echoes and p = 6 parameters in the tests, is our extension,
+and the result is an approximation. For the residual scheme the residuals are
+divided by √(1 − h) for their leverage h and then centred, as in Fox and
+Weisberg (reference 5, after Davison and Hinkley's Algorithm 6.3). The wild
+scheme is Wu's resampling (reference 9, §7), with its r/√(1 − w), later named
+the wild bootstrap by Mammen (reference 10). It uses Rademacher (±1) weights,
+as used by Cameron et al. (reference 7), not Mammen's two-point weights.
 
 The echoes themselves are not resampled. The beat often sits close to the
-Nyquist frequency of the echo train (about 216 Hz at a Siemens 3 T, against
-231 Hz for 32 echoes at 2.16 ms spacing), so a resample that drops the echoes
-pinning the beat can fit an aliased frequency with an R² near 1.
+Nyquist frequency of the echo train (about 215 Hz for a 15 °C phantom at
+123.2 MHz, against 231 Hz for 32 echoes at 2.16 ms spacing), so a resample that
+drops the echoes pinning the beat can fit an aliased frequency with an R² near 1.
+
+!!! note "Why residuals and not cases, and what that costs"
+    Fox and Weisberg (reference 5, §3.4) caution: "if the model is incorrectly
+    specified — for example, if there is unmodeled nonlinearity, non-constant
+    error variance, or outliers — these characteristics will not carry over
+    into the resampled data sets. For this reason, it may be preferable to
+    perform random-x resampling even when it makes sense to think of the model
+    matrix as fixed." qmri does not follow that recommendation. Here the
+    design points are fixed and sampling-critical: the echo times are the
+    sampling grid of an oscillation near its Nyquist frequency, and resampling
+    them changes the grid and admits aliases that the full train rules out
+    (figure below).
+
+    The cost is the behaviour under model error. The residual bootstrap
+    resamples the misfit as if it were noise, so the reported spread includes
+    the misfit and does not estimate the bias. In a simulation
+    (`scripts/thermometry_model_error.py`; 15 °C, 123.2 MHz, 32 echoes at
+    2.16 ms, noise SD 0.01, 40 realisations, n_bootstrap = 100; fits that
+    landed on the alias of the beat are left out of the real SD):
+
+    | Scenario | Real SD (°C) | Bias (°C) | Bootstrap u (°C) | u / real SD |
+    |---|---|---|---|---|
+    | Correct model, white noise | 0.054 | 0.00 | 0.068 | 1.2 |
+    | Gaussian (inhomogeneous-field) decay | 0.060 | +0.48 | 0.70 | 11.5 |
+    | Small third (water) resonance | 0.053 | +0.11 | 0.20 | 3.8 |
+
+    A bootstrap value much larger than the covariance value, or a low R², is a
+    hint of model error, not of noise.
 
 <figure markdown="span">
   ![Bootstrap resample temperatures from echo resampling and from the residual bootstrap, and an echo resample that admits an alias](img/thermometry-bootstrap-before-after.png)
-  <figcaption>For one noisy 15 °C signal, one of 200 echo resamples landed on the alias at −11.7 °C with R² 0.998 and inflated the former SD to 1.89 °C, while the residual bootstrap's robust SD of 0.092 °C matches the 0.081 °C spread over 200 noise realisations (A); dropping the odd echoes leaves a 180 °C beat that fits the retained echoes as well as the truth but not the dropped ones (B).</figcaption>
+  <figcaption>For one noisy 15 °C signal, one of 200 echo resamples landed on the alias at −11.7 °C with R² 0.998 and inflated the former SD to 1.89 °C (observed with SciPy 1.17; which resamples alias depends on the optimiser path, so the count varies with the SciPy version and machine), while the residual bootstrap's robust SD of 0.092 °C matches the 0.081 °C spread over 200 noise realisations (A); dropping the odd echoes leaves a 180 °C beat that fits the retained echoes as well as the truth but not the dropped ones (B).</figcaption>
 </figure>
 
 !!! warning "Uniform echo spacing cannot tell Δf from 1/ΔTE − Δf"
@@ -337,16 +406,18 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 ### References
 
 1. Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. "Absolute MR thermometry using time-domain analysis of multi-gradient-echo magnitude images." Magn. Reson. Med. 64:239-248, 2010. [doi:10.1002/mrm.22429](https://doi.org/10.1002/mrm.22429). The method implemented here; its Eq. 2 is the °C/Hz form of the calibration, citing reference 2.
-2. Ammann, C., Meier, P. and Merbach, A.E. "A simple multinuclear NMR thermometer." J. Magn. Reson. 46:319-321, 1982. [doi:10.1016/0022-2364(82)90147-0](https://doi.org/10.1016/0022-2364%2882%2990147-0). The source of the calibration, T(K) = 466.5 − 102.00·Δδ (ppm), between 273 and 416 K. It gives no uncertainty for the coefficients and no sample composition. It cites Raiford, Fisk and Becker (Anal. Chem. 51:2050-2051, 1979) only among earlier calibrations, which have not been checked here.
+2. Ammann, C., Meier, P. and Merbach, A.E. "A simple multinuclear NMR thermometer." J. Magn. Reson. 46:319-321, 1982. [doi:10.1016/0022-2364(82)90147-0](https://doi.org/10.1016/0022-2364%2882%2990147-0). The source of the calibration, T(K) = 466.5 − 102.00·Δδ (ppm), between 273 and 416 K. It gives no uncertainty for the coefficients and no sample composition; its ±0.5 K is agreement with Van Geet's results, and its ±0.2 K is the reproducibility of its reference thermometer with the sample rotating, not an accuracy of the calibration. It does not name the two resonances (references 1 and 3 do). It cites Raiford, Fisk and Becker (Anal. Chem. 51:2050-2051, 1979) only among earlier calibrations, which have not been checked here.
 3. Spees, W.M., Song, S.-K., Garbow, J.R., Neil, J.J. and Ackerman, J.J.H. "Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences." Magn. Reson. Med. 68:319-324, 2012. [doi:10.1002/mrm.23201](https://doi.org/10.1002/mrm.23201). States the same relation, with the 1H frequency in the magnet as the reference, and attributes it to reference 2.
-4. Van Geet, A.L. "Calibration of the methanol and glycol nuclear magnetic resonance thermometers with a static thermistor probe." Anal. Chem. 40(14):2227-2229, 1968. [doi:10.1021/ac50158a064](https://doi.org/10.1021/ac50158a064). An independent glycol calibration, T = 466.0 − 1.694·|Δν| (Δν in Hz on a 60 MHz spectrometer), 310–410 K.
-5. Fox, J. and Weisberg, S. "Bootstrapping Regression Models in R." Appendix to An R Companion to Applied Regression, 3rd ed., 2018. Residual against case resampling, and leverage-adjusted residuals.
+4. Van Geet, A.L. "Calibration of the methanol and glycol nuclear magnetic resonance thermometers with a static thermistor probe." Anal. Chem. 40(14):2227-2229, 1968. [doi:10.1021/ac50158a064](https://doi.org/10.1021/ac50158a064). An independent glycol calibration, T = 466.0 − 1.694·|Δν| (Δν in Hz on a 60 MHz spectrometer), 310–410 K. Taking the spectrometer as 60 MHz, it lies within about 0.3 K of reference 2 over that range (0.30 K at 410 K; our arithmetic).
+5. Fox, J. and Weisberg, S. "Bootstrapping Regression Models in R." Appendix to An R Companion to Applied Regression, 3rd ed., 2018, §3.4. Residual against case resampling; the centred, leverage-adjusted residuals of the residual scheme (after Davison and Hinkley 1997, Algorithm 6.3); and the caution that residual resampling does not carry model error into the resamples.
 6. Shalizi, C.R. "The Bootstrap." Lecture notes, 36-402 Advanced Data Analysis, Carnegie Mellon University, 2011.
-7. Cameron, A.C., Gelbach, J.B. and Miller, D.L. "Bootstrap-based improvements for inference with clustered errors." Rev. Econ. Stat. 90(3):414-427, 2008. [doi:10.1162/rest.90.3.414](https://doi.org/10.1162/rest.90.3.414). Rademacher weights for the wild bootstrap.
-8. Freedman, D.A. "Bootstrapping regression models." Ann. Stat. 9(6):1218-1228, 1981. [doi:10.1214/aos/1176345638](https://doi.org/10.1214/aos/1176345638). Resampling centred residuals in the fixed-design, homoscedastic regression model (linear models).
-9. Wu, C.F.J. "Jackknife, bootstrap and other resampling methods in regression analysis." Ann. Stat. 14(4):1261-1295, 1986. [doi:10.1214/aos/1176350142](https://doi.org/10.1214/aos/1176350142). Resampling r·t*/√(1 − w), robust to heteroscedastic errors (§7).
-10. Mammen, E. "Bootstrap and wild bootstrap for high dimensional linear models." Ann. Stat. 21(1):255-285, 1993. [doi:10.1214/aos/1176349025](https://doi.org/10.1214/aos/1176349025). Names the wild bootstrap and proves its consistency for linear models.
-11. Rousseeuw, P.J. and Croux, C. "Alternatives to the median absolute deviation." J. Am. Stat. Assoc. 88(424):1273-1283, 1993. [doi:10.1080/01621459.1993.10476408](https://doi.org/10.1080/01621459.1993.10476408). The constant 1.4826.
+7. Cameron, A.C., Gelbach, J.B. and Miller, D.L. "Bootstrap-based improvements for inference with clustered errors." NBER Technical Working Paper 344, 2007. [doi:10.3386/t0344](https://doi.org/10.3386/t0344) (published in Rev. Econ. Stat. 90(3):414-427, 2008; the working paper is the version read). Uses Rademacher (±1) weights for the wild bootstrap, per cluster; its footnote 8 credits Davidson and Flachaire (2001) for their support. ±1 weights already appear in reference 9, §7(i).
+8. Freedman, D.A. "Bootstrapping regression models." Ann. Stat. 9(6):1218-1228, 1981. [doi:10.1214/aos/1176345638](https://doi.org/10.1214/aos/1176345638). Resampling centred residuals in the fixed-design, homoscedastic regression model (linear models, p fixed and n large).
+9. Wu, C.F.J. "Jackknife, bootstrap and other resampling methods in regression analysis." Ann. Stat. 14(4):1261-1295, 1986. [doi:10.1214/aos/1176350142](https://doi.org/10.1214/aos/1176350142). Resampling r·t*/√(1 − w), robust to heteroscedastic errors (§7); its §2 residual bootstrap normalises by (1 − k/n)^½ instead.
+10. Mammen, E. "Bootstrap and wild bootstrap for high dimensional linear models." Ann. Stat. 21(1):255-285, 1993. [doi:10.1214/aos/1176349025](https://doi.org/10.1214/aos/1176349025). Names the wild bootstrap and proves its consistency for linear models with a random design (Theorem 1).
+11. Rousseeuw, P.J. and Croux, C. "Alternatives to the median absolute deviation." J. Am. Stat. Assoc. 88(424):1273-1283, 1993. [doi:10.1080/01621459.1993.10476408](https://doi.org/10.1080/01621459.1993.10476408). The constant 1.4826, and the MAD's 37 % Gaussian efficiency.
+12. JCGM 100:2008. *Evaluation of measurement data — Guide to the expression of uncertainty in measurement* (GUM). Standard uncertainty (2.3.1), Type A evaluation (2.3.2, 4.2), combined standard uncertainty (2.3.4, 7.2.1).
+13. JCGM 101:2008. *Evaluation of measurement data — Supplement 1 to the GUM: propagation of distributions using a Monte Carlo method*. The standard deviation of the Monte Carlo values as the standard uncertainty (7.6).
 
 ---
 

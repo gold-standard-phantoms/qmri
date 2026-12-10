@@ -250,7 +250,7 @@ $$
 T[\mathrm{K}] = 466.5 - 102.00 \cdot \Delta\delta, \qquad 273 \le T \le 416\ \mathrm{K}
 $$
 
-where $\Delta\delta$ is the chemical-shift difference between the hydroxyl and methylene resonances in ppm. Since 466.5 K = 193.35 °C and $\Delta\delta = 10^6 \cdot |\Delta f_{12}| / (\gamma B_0)$, it is the same relation as the form given by Sprinkhuizen et al. [6] (Eq. 2), which qmri uses:
+where $\Delta\delta$ is the chemical-shift difference of ethylene glycol in ppm. Ammann et al. do not name the two resonances; Sprinkhuizen et al. [6] and Spees et al. [13] identify them as the hydroxyl and methylene resonances. Since 466.5 K = 193.35 °C and $\Delta\delta = 10^6 \cdot |\Delta f_{12}| / (\gamma B_0)$, it is the same relation as the form given by Sprinkhuizen et al. [6] (Eq. 2), which qmri uses:
 
 $$
 T[°C] = 193.35 - \frac{1.02 \times 10^8 \cdot |\Delta f_{12}|}{\gamma \cdot B_0}
@@ -268,7 +268,7 @@ $$
 \Delta f_{12} = \frac{(193.35 - T) \cdot \gamma \cdot B_0}{1.02 \times 10^8}
 $$
 
-Limits of the calibration: Ammann et al. give no uncertainty for the coefficients and do not state the sample composition (neat or diluted glycol, or its water content). An independent calibration by Van Geet [8], $T = 466.0 - 1.694\,|\Delta\nu|$ with $\Delta\nu$ in Hz on a 60 MHz spectrometer over 310-410 K, does not state it either. Ethylene glycol is hygroscopic, and we have no source for the effect of water content on the relation, so the error for a phantom whose glycol has taken up water is unknown.
+Limits of the calibration: Ammann et al. give no uncertainty for the coefficients (their ±0.5 K is agreement with Van Geet's results, not an uncertainty) and do not state the sample composition (neat or diluted glycol, or its water content). An independent calibration by Van Geet [8], $T = 466.0 - 1.694\,|\Delta\nu|$ with $\Delta\nu$ in Hz on a 60 MHz spectrometer over 310-410 K, does not state it either; taking the spectrometer as 60 MHz, it lies within about 0.3 K of Ammann over that range (our arithmetic). Ethylene glycol is hygroscopic, and we have no source for the effect of water content on the relation, so the error for a phantom whose glycol has taken up water is unknown.
 
 ### Temperature Uncertainty
 
@@ -279,6 +279,8 @@ u(T) = \frac{1.02 \times 10^8 \cdot u(\Delta f_{12})}{\gamma \cdot B_0}
 $$
 
 Where $u(\Delta f_{12})$ is the uncertainty in the fitted frequency difference.
+
+This is the **fit (statistical) component** only: a Type A evaluation of the noise in the fit [15, 2.3.2 and 4.2], not the combined standard uncertainty of the temperature [15, 2.3.4 and 7.2.1]. It excludes the uncertainty of the calibration relation (Ammann et al. give none), of the centre frequency $\gamma B_0$, partial volume and the glycol's water content. The bootstrap estimates below are the same component, and under model error they also contain the misfit without estimating the bias it causes.
 
 ### Fitting Methodology
 
@@ -295,7 +297,9 @@ For regionwise analysis with multiple voxels, bootstrap resampling can estimate 
 2. Fitting the mean signal of each sample
 3. Computing 1.4826 × the median absolute deviation of the fitted temperatures, which is consistent for a normal standard deviation [12]
 
-For a single signal, the uncertainty comes from a residual bootstrap over the fixed echo times: centred residuals are resampled with the design held fixed [9] (a linear-model result, which qmri applies to this nonlinear fit), after dividing each by $\sqrt{1 - h}$ for its leverage $h$ [10]. The wild option keeps each residual at its own echo and multiplies it by a random sign [10, 11], which tolerates noise whose spread changes along the echo train.
+For a single signal, the uncertainty comes from a residual bootstrap over the fixed echo times: centred residuals are resampled with the design held fixed [9] (a linear-model result for p fixed and n large, which qmri applies to this nonlinear fit with n echoes and p = 6), after dividing each by $\sqrt{1 - h}$ for its leverage $h$ and centring, as in Fox and Weisberg [14] (after Davison and Hinkley's Algorithm 6.3). The wild option keeps each residual at its own echo, scaled by $1/\sqrt{1 - w}$, and multiplies it by a random sign [10, 11], which tolerates noise whose spread changes along the echo train but assumes it is symmetric.
+
+Fox and Weisberg [14] caution that residual resampling does not carry model error into the resamples, and that case resampling "may be preferable" even with a fixed design. qmri does not resample cases (echoes), because the echo times are the sampling grid of a beat near its Nyquist frequency and resampling them admits aliases. Under model error the residual bootstrap therefore reports the misfit as spread: 3.8 to 11.5 times the real spread in the simulation in `scripts/thermometry_model_error.py`.
 
 ### Comparison: PRF vs Multi-Echo Methods
 
@@ -330,6 +334,12 @@ For a single signal, the uncertainty comes from a residual bootstrap over the fi
 
 10. Wu CFJ. Jackknife, bootstrap and other resampling methods in regression analysis. *Annals of Statistics*. 1986;14(4):1261-1295. doi:10.1214/aos/1176350142.
 
-11. Mammen E. Bootstrap and wild bootstrap for high dimensional linear models. *Annals of Statistics*. 1993;21(1):255-285. doi:10.1214/aos/1176349025. Names the wild bootstrap; qmri uses Rademacher (±1) weights (Cameron AC, Gelbach JB, Miller DL, *Rev Econ Stat* 2008;90(3):414-427), not Mammen's two-point weights.
+11. Mammen E. Bootstrap and wild bootstrap for high dimensional linear models. *Annals of Statistics*. 1993;21(1):255-285. doi:10.1214/aos/1176349025. Names the wild bootstrap and proves its consistency for linear models with a random design (Theorem 1). qmri uses Rademacher (±1) weights, as used by Cameron AC, Gelbach JB, Miller DL, *Bootstrap-based improvements for inference with clustered errors*, NBER Technical Working Paper 344, 2007, doi:10.3386/t0344 (published in *Rev Econ Stat* 2008;90(3):414-427), not Mammen's two-point weights. ±1 weights already appear in Wu [10], §7(i).
 
 12. Rousseeuw PJ, Croux C. Alternatives to the median absolute deviation. *Journal of the American Statistical Association*. 1993;88(424):1273-1283. doi:10.1080/01621459.1993.10476408.
+
+13. Spees WM, Song S-K, Garbow JR, Neil JJ, Ackerman JJH. Use of ethylene glycol to evaluate gradient performance in gradient-intensive diffusion MR sequences. *Magnetic Resonance in Medicine*. 2012;68:319-324. doi:10.1002/mrm.23201.
+
+14. Fox J, Weisberg S. Bootstrapping regression models in R. Appendix to *An R Companion to Applied Regression*, 3rd ed. 2018; §3.4.
+
+15. JCGM 100:2008. *Evaluation of measurement data — Guide to the expression of uncertainty in measurement* (GUM).
