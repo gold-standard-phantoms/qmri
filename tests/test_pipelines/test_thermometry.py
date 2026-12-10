@@ -5,21 +5,34 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from qmri.constants import GAMMA_H
 from qmri.io import load_nifti_image, save_nifti
 from qmri.pipelines.thermometry import (
     MultiEchoThermometryReport,
     run_multiecho_thermometry,
 )
+from qmri.pipelines.thermometry import multiecho as pipeline_module
 from qmri.thermometry import multiecho
 
 B0 = 3.0
 # ImagingFrequency = gamma (MHz/T) * B0, used to populate JSON sidecars.
 IMAGING_FREQUENCY_MHZ = 42.577_478_92 * B0
+# Centre frequency of a Siemens "3 T" scanner (about 2.89 T).
+SIEMENS_3T_IMAGING_FREQUENCY_MHZ = 123.2
 
 
-def _region_signal(temperature: float, echo_times: np.ndarray) -> np.ndarray:
-    """Dual-resonance signal for a single temperature."""
-    df = multiecho.calculate_df_from_temperature(temperature, B0)
+def _region_signal(
+    temperature: float,
+    echo_times: np.ndarray,
+    imaging_frequency_mhz: float | None = None,
+) -> np.ndarray:
+    """Dual-resonance signal for a single temperature (at B0, or at f0 if given)."""
+    if imaging_frequency_mhz is None:
+        df = multiecho.calculate_df_from_temperature(temperature, B0)
+    else:
+        df = multiecho.calculate_df_from_temperature(
+            temperature, imaging_frequency_mhz=imaging_frequency_mhz
+        )
     return multiecho.thermometry_signal_model(echo_times, 1.0, 0.5, 30.0, 40.0, df, 0.0)
 
 
@@ -29,6 +42,7 @@ def _write_dataset(
     echo_times: np.ndarray,
     *,
     sidecar: dict[str, object] | None = None,
+    imaging_frequency_mhz: float | None = None,
 ) -> tuple[Path, Path, Path]:
     """Write a multi-echo image, segmentation and echo-times file to ``directory``.
 
@@ -43,7 +57,9 @@ def _write_dataset(
     labels = list(region_temperatures)
     chunk = len(flat) // len(labels)
     for label_index, label in enumerate(labels):
-        region = _region_signal(region_temperatures[label], echo_times)
+        region = _region_signal(
+            region_temperatures[label], echo_times, imaging_frequency_mhz
+        )
         for i, j, k in flat[label_index * chunk : (label_index + 1) * chunk]:
             segmentation[i, j, k] = label
             signal[i, j, k, :] = region
@@ -148,6 +164,80 @@ class TestRunMultiEchoThermometry:
         )
 
         assert report.magnetic_field_tesla == pytest.approx(B0)
+
+    def test_sidecar_imaging_frequency_is_passed_through(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A sidecar ImagingFrequency reaches the fit as f0, not as Tesla."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        f0_mhz = SIEMENS_3T_IMAGING_FREQUENCY_MHZ
+        image_path, seg_path, te_path = _write_dataset(
+            tmp_path,
+            {1: 12.6, 2: 30.0},
+            echo_times,
+            sidecar={"ImagingFrequency": f0_mhz, "MagneticFieldStrength": 3.0},
+            imaging_frequency_mhz=f0_mhz,
+        )
+
+        seen: dict[str, object] = {}
+        original = pipeline_module.fit_multiecho_thermometry_image
+
+        def spy(*args: object, **kwargs: object) -> object:
+            seen.update(kwargs)
+            return original(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(pipeline_module, "fit_multiecho_thermometry_image", spy)
+        _, report = run_multiecho_thermometry(
+            multiecho_files=[image_path],
+            segmentation_file=seg_path,
+            echo_times_files=[te_path],
+            save_outputs=False,
+        )
+
+        assert seen["imaging_frequency_mhz"] == f0_mhz
+        assert seen["magnetic_field_tesla"] is None
+        recovered = {r.region_id: r.temperature for r in report.regions}
+        assert recovered[1] == pytest.approx(12.6, abs=1e-3)
+        assert recovered[2] == pytest.approx(30.0, abs=1e-3)
+        assert report.magnetic_field_tesla == pytest.approx(f0_mhz * 1e6 / GAMMA_H)
+
+    def test_explicit_imaging_frequency_overrides_sidecar(self, tmp_path: Path) -> None:
+        """An explicit imaging_frequency_mhz takes precedence over the sidecar."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        f0_mhz = SIEMENS_3T_IMAGING_FREQUENCY_MHZ
+        image_path, seg_path, te_path = _write_dataset(
+            tmp_path,
+            {1: 12.6},
+            echo_times,
+            sidecar={"MagneticFieldStrength": 3.0},
+            imaging_frequency_mhz=f0_mhz,
+        )
+
+        _, report = run_multiecho_thermometry(
+            multiecho_files=[image_path],
+            segmentation_file=seg_path,
+            echo_times_files=[te_path],
+            imaging_frequency_mhz=f0_mhz,
+            save_outputs=False,
+        )
+
+        assert report.regions[0].temperature == pytest.approx(12.6, abs=1e-3)
+        assert report.magnetic_field_tesla == pytest.approx(f0_mhz * 1e6 / GAMMA_H)
+
+    def test_explicit_field_and_frequency_raise(self, tmp_path: Path) -> None:
+        """Passing both magnetic_field_tesla and imaging_frequency_mhz raises."""
+        echo_times = np.linspace(0.001, 0.024, 24)
+        image_path, seg_path, te_path = _write_dataset(tmp_path, {1: 25.0}, echo_times)
+
+        with pytest.raises(ValueError, match="only one"):
+            run_multiecho_thermometry(
+                multiecho_files=[image_path],
+                segmentation_file=seg_path,
+                echo_times_files=[te_path],
+                magnetic_field_tesla=B0,
+                imaging_frequency_mhz=SIEMENS_3T_IMAGING_FREQUENCY_MHZ,
+                save_outputs=False,
+            )
 
     def test_multiple_images_concatenate_and_sort_echoes(self, tmp_path: Path) -> None:
         """Echoes from multiple images are concatenated and sorted by echo time."""

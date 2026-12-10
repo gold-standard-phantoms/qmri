@@ -11,9 +11,10 @@ At a high level it:
 - Loads a 3D segmentation/label map co-located with the images.
 - Loads echo times (in seconds) for each image, concatenates them, and sorts all
   echoes by echo time.
-- Determines the magnetic field strength $B_0$ (Tesla) from an explicit argument
-  or from a JSON sidecar (``ImagingFrequency`` in MHz or ``MagneticFieldStrength``
-  in Tesla).
+- Takes the scanner centre frequency $f_0 = \gamma B_0$ (``ImagingFrequency``,
+  MHz) or the magnetic field strength $B_0$ (Tesla) from an explicit argument or
+  from a JSON sidecar. ``ImagingFrequency`` is passed to the fit as is, since a
+  scanner's nominal field strength is not its true $B_0$.
 - Runs region-wise, voxel-wise or bootstrap region-wise fitting and (optionally)
   writes a temperature map NIfTI and a JSON report.
 """
@@ -106,18 +107,21 @@ def _load_echo_times(path: Path) -> NDArray[np.float64]:
     return values
 
 
-def _magnetic_field_from_sidecar(sidecar: dict[str, object]) -> float | None:
-    """Derive $B_0$ (Tesla) from a BIDS/JSON sidecar, or ``None`` if absent.
+def _field_from_sidecar(
+    sidecar: dict[str, object],
+) -> tuple[float | None, float | None] | None:
+    """Read the field from a BIDS/JSON sidecar, or ``None`` if absent.
 
-    ``ImagingFrequency`` (in MHz) takes precedence over
+    Returns ``(magnetic_field_tesla, imaging_frequency_mhz)`` with exactly one
+    value set. ``ImagingFrequency`` (in MHz) takes precedence over
     ``MagneticFieldStrength`` (in Tesla).
     """
     imaging_frequency = sidecar.get("ImagingFrequency")
     if isinstance(imaging_frequency, (int, float)):
-        return float(imaging_frequency) / (GAMMA_H / 1e6)
+        return None, float(imaging_frequency)
     field_strength = sidecar.get("MagneticFieldStrength")
     if isinstance(field_strength, (int, float)):
-        return float(field_strength)
+        return float(field_strength), None
     return None
 
 
@@ -130,6 +134,7 @@ def run_multiecho_thermometry(
     n_bootstrap: int = 100,
     df_init: DfInitMethod = "multistart",
     magnetic_field_tesla: float | None = None,
+    imaging_frequency_mhz: float | None = None,
     output_dir: str | Path | None = None,
     output_prefix: str | None = None,
     save_outputs: bool = True,
@@ -152,9 +157,15 @@ def run_multiecho_thermometry(
         df_init: Frequency starting-value strategy — ``"multistart"`` (default),
             ``"fixed"`` or ``"lombscargle"``. See
             :data:`qmri.thermometry.DfInitMethod`.
-        magnetic_field_tesla: Magnetic field strength in Tesla. If ``None``, it is
-            read from the first JSON sidecar containing ``ImagingFrequency`` or
+        magnetic_field_tesla: Magnetic field strength in Tesla. If neither this
+            nor ``imaging_frequency_mhz`` is given, the field is read from the
+            first JSON sidecar containing ``ImagingFrequency`` or
             ``MagneticFieldStrength``.
+        imaging_frequency_mhz: Scanner centre frequency $f_0 = \gamma B_0$ in
+            MHz (DICOM ImagingFrequency), used in place of
+            ``magnetic_field_tesla``. Give at most one of the two. Prefer it to a
+            nominal field strength: a Siemens "3 T" scanner runs at about
+            2.89 T, and a nominal 3.0 T reads about 6 °C warm.
         output_dir: Directory for output files. Defaults to the directory of the
             first input image. Only used when ``save_outputs`` is ``True``.
         output_prefix: Prefix for output filenames. Defaults to the first input
@@ -216,10 +227,10 @@ def run_multiecho_thermometry(
     # Determine B0 and acquisition times from JSON sidecars.
     sidecars = [load_sidecar(p) for p in multiecho_paths]
     acquisition_date_time: list[str] = []
-    detected_field: float | None = None
+    detected_field: tuple[float | None, float | None] | None = None
     for sidecar in sidecars:
         if detected_field is None:
-            detected_field = _magnetic_field_from_sidecar(sidecar)
+            detected_field = _field_from_sidecar(sidecar)
         if "AcquisitionDateTime" in sidecar:
             acquisition_date_time.append(str(sidecar["AcquisitionDateTime"]))
         elif "AcquisitionTime" in sidecar:
@@ -227,13 +238,17 @@ def run_multiecho_thermometry(
         else:
             acquisition_date_time.append("Unknown")
 
-    field_tesla = (
-        magnetic_field_tesla if magnetic_field_tesla is not None else detected_field
-    )
-    if field_tesla is None:
+    field_tesla: float | None
+    frequency_mhz: float | None
+    if magnetic_field_tesla is not None or imaging_frequency_mhz is not None:
+        field_tesla, frequency_mhz = magnetic_field_tesla, imaging_frequency_mhz
+    elif detected_field is not None:
+        field_tesla, frequency_mhz = detected_field
+    else:
         msg = (
             "Magnetic field strength could not be determined. Pass "
-            "magnetic_field_tesla explicitly, or provide a JSON sidecar with "
+            "magnetic_field_tesla or imaging_frequency_mhz explicitly, or "
+            "provide a JSON sidecar with "
             "'ImagingFrequency' (MHz) or 'MagneticFieldStrength' (Tesla)."
         )
         raise ValueError(msg)
@@ -261,10 +276,17 @@ def run_multiecho_thermometry(
         segmentation=segmentation_image.data,
         echo_times=sorted_echo_times,
         magnetic_field_tesla=field_tesla,
+        imaging_frequency_mhz=frequency_mhz,
         method=method,
         n_bootstrap=n_bootstrap,
         df_init=df_init,
     )
+
+    # The report keeps B0 in Tesla; from a centre frequency it is f0 / gamma.
+    if frequency_mhz is not None:
+        reported_field_tesla = frequency_mhz / (GAMMA_H / 1e6)
+    elif field_tesla is not None:
+        reported_field_tesla = field_tesla
 
     temperature_image = NiftiImage(
         data=temperature_map,
@@ -293,7 +315,7 @@ def run_multiecho_thermometry(
         input_files=multiecho_paths,
         segmentation_file=segmentation_path,
         output_file=output_path,
-        magnetic_field_tesla=float(field_tesla),
+        magnetic_field_tesla=float(reported_field_tesla),
         analysis_method=method,
         n_bootstrap=n_bootstrap if method == "regionwise_bootstrap" else None,
         echo_times=[float(t) for t in sorted_echo_times],

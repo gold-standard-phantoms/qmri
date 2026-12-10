@@ -25,6 +25,10 @@ Theory:
 
     $$T[°C] = 193.35 - 1.02 \times 10^8 \cdot \frac{|\Delta f_{12}|}{\gamma B_0}$$
 
+    $\gamma B_0$ is the scanner's centre frequency $f_0$ (DICOM ImagingFrequency,
+    (0018,0084)). Pass it as ``imaging_frequency_mhz`` where it is known: the
+    nominal field strength of a scanner is not its true $B_0$.
+
 References:
     .. [1] Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. (2010),
            Absolute MR thermometry using time-domain analysis of multi-gradient-echo
@@ -150,9 +154,66 @@ def thermometry_signal_model(
     return np.sqrt(radicand)
 
 
+def _larmor_frequency_hz(
+    magnetic_field_tesla: float | None,
+    imaging_frequency_mhz: float | None,
+) -> float:
+    r"""Return the proton Larmor frequency $\gamma B_0$ in Hz.
+
+    Exactly one of the two inputs must be given. ``imaging_frequency_mhz`` is
+    the scanner's centre frequency $f_0$, which is $\gamma B_0$ itself, so it
+    needs no gyromagnetic ratio.
+
+    Args:
+        magnetic_field_tesla: Magnetic field strength $B_0$ in Tesla.
+        imaging_frequency_mhz: Scanner centre frequency $f_0$ in MHz (DICOM
+            ImagingFrequency).
+
+    Returns:
+        $\gamma B_0$ in Hz.
+
+    Raises:
+        ValueError: If both or neither input is given, or the given value is
+            not positive.
+    """
+    if imaging_frequency_mhz is None:
+        if magnetic_field_tesla is None:
+            msg = "Give either magnetic_field_tesla or imaging_frequency_mhz."
+            raise ValueError(msg)
+        if not magnetic_field_tesla > 0:
+            msg = f"magnetic_field_tesla must be positive, got {magnetic_field_tesla}."
+            raise ValueError(msg)
+        return GAMMA_H * magnetic_field_tesla
+    if magnetic_field_tesla is not None:
+        msg = (
+            "Give only one of magnetic_field_tesla and imaging_frequency_mhz, not both."
+        )
+        raise ValueError(msg)
+    if not imaging_frequency_mhz > 0:
+        msg = f"imaging_frequency_mhz must be positive, got {imaging_frequency_mhz}."
+        raise ValueError(msg)
+    return imaging_frequency_mhz * 1e6
+
+
+def _temperature_from_larmor(
+    df: float | NDArray[np.floating], larmor_hz: float
+) -> float | NDArray[np.floating]:
+    """Ethylene-glycol temperature (°C) from Δf (Hz) and γB0 (Hz)."""
+    return 193.35 - (1.02e8 * np.abs(df)) / larmor_hz
+
+
+def _temperature_uncertainty_from_larmor(
+    df_uncertainty: float, larmor_hz: float
+) -> float:
+    """Temperature uncertainty (°C) from u(Δf) (Hz) and γB0 (Hz)."""
+    return (1.02e8 * df_uncertainty) / larmor_hz
+
+
 def calculate_df_from_temperature(
     temperature_celsius: float | NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> float | NDArray[np.floating]:
     r"""Calculate frequency difference from temperature for ethylene glycol.
 
@@ -166,9 +227,16 @@ def calculate_df_from_temperature(
     Args:
         temperature_celsius: Temperature in degrees Celsius.
         magnetic_field_tesla: Magnetic field strength in Tesla.
+        imaging_frequency_mhz: Scanner centre frequency $f_0 = \gamma B_0$ in
+            MHz (DICOM ImagingFrequency), used in place of
+            ``magnetic_field_tesla``. Give exactly one of the two.
 
     Returns:
         Frequency difference in Hz.
+
+    Raises:
+        ValueError: If both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the value is not positive.
 
     Example:
         ```python
@@ -179,12 +247,15 @@ def calculate_df_from_temperature(
         print(f"Frequency difference: {df:.1f} Hz")
         ```
     """
-    return ((193.35 - temperature_celsius) * GAMMA_H * magnetic_field_tesla) / 1.02e8
+    larmor_hz = _larmor_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz)
+    return ((193.35 - temperature_celsius) * larmor_hz) / 1.02e8
 
 
 def calculate_temperature_from_df(
     df: float | NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> float | NDArray[np.floating]:
     r"""Calculate temperature from frequency difference for ethylene glycol.
 
@@ -195,12 +266,24 @@ def calculate_temperature_from_df(
     This relationship is specific to ethylene glycol and should not be
     used for other substances without recalibration.
 
+    With the scanner centre frequency $f_0 = \gamma B_0$ in Hz this is
+    $T = 193.35 - 1.02 \times 10^8 \cdot |\Delta f| / f_0$. Prefer
+    ``imaging_frequency_mhz`` when it is known: a Siemens "3 T" scanner runs
+    at about 2.89 T, and passing a nominal 3.0 T reads about 6 °C warm.
+
     Args:
         df: Frequency difference in Hz.
         magnetic_field_tesla: Magnetic field strength in Tesla.
+        imaging_frequency_mhz: Scanner centre frequency $f_0 = \gamma B_0$ in
+            MHz (DICOM ImagingFrequency), used in place of
+            ``magnetic_field_tesla``. Give exactly one of the two.
 
     Returns:
         Temperature in degrees Celsius.
+
+    Raises:
+        ValueError: If both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the value is not positive.
 
     Example:
         ```python
@@ -209,14 +292,22 @@ def calculate_temperature_from_df(
         # Convert frequency difference to temperature at 3T
         temperature = calculate_temperature_from_df(200.0, 3.0)
         print(f"Temperature: {temperature:.1f} °C")
+
+        # Better: use the scanner centre frequency (ImagingFrequency, MHz)
+        temperature = calculate_temperature_from_df(
+            200.0, imaging_frequency_mhz=123.2
+        )
         ```
     """
-    return 193.35 - (1.02e8 * np.abs(df)) / (GAMMA_H * magnetic_field_tesla)
+    larmor_hz = _larmor_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz)
+    return _temperature_from_larmor(df, larmor_hz)
 
 
 def calculate_temperature_uncertainty(
     df_uncertainty: float,
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> float:
     r"""Calculate temperature uncertainty from frequency difference uncertainty.
 
@@ -227,9 +318,16 @@ def calculate_temperature_uncertainty(
     Args:
         df_uncertainty: Uncertainty in frequency difference (Hz).
         magnetic_field_tesla: Magnetic field strength in Tesla.
+        imaging_frequency_mhz: Scanner centre frequency $f_0 = \gamma B_0$ in
+            MHz (DICOM ImagingFrequency), used in place of
+            ``magnetic_field_tesla``. Give exactly one of the two.
 
     Returns:
         Uncertainty in temperature (°C).
+
+    Raises:
+        ValueError: If both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the value is not positive.
 
     Example:
         ```python
@@ -240,7 +338,8 @@ def calculate_temperature_uncertainty(
         print(f"Temperature uncertainty: {temp_uncertainty:.2f} °C")
         ```
     """
-    return (1.02e8 * df_uncertainty) / (GAMMA_H * magnetic_field_tesla)
+    larmor_hz = _larmor_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz)
+    return _temperature_uncertainty_from_larmor(df_uncertainty, larmor_hz)
 
 
 def lsq_fit_thermometry_signal_model(
@@ -462,13 +561,15 @@ class MultiEchoResult:
 def fit_multiecho_thermometry(
     signal: NDArray[np.floating],
     echo_times: NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
     method: Literal["single", "bootstrap"] = "single",
     n_bootstrap: int = 100,
     r_squared_threshold: float = R_SQUARED_THRESHOLD,
     df_init: DfInitMethod = "multistart",
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> MultiEchoResult:
-    """Fit multi-echo signal to dual-resonance model for thermometry.
+    r"""Fit multi-echo signal to dual-resonance model for thermometry.
 
     This function fits the dual-resonance signal model to multi-echo
     magnitude data and converts the fitted frequency difference to
@@ -487,12 +588,17 @@ def fit_multiecho_thermometry(
             For bootstrap, samples below threshold are excluded.
         df_init: Frequency starting-value strategy — ``"multistart"`` (default),
             ``"fixed"`` or ``"lombscargle"``. See :data:`DfInitMethod`.
+        imaging_frequency_mhz: Scanner centre frequency $f_0 = \gamma B_0$ in
+            MHz (DICOM ImagingFrequency), used in place of
+            ``magnetic_field_tesla``. Give exactly one of the two.
 
     Returns:
         MultiEchoResult containing temperature, uncertainty, and fit parameters.
 
     Raises:
-        ValueError: If signal and echo_times have different lengths.
+        ValueError: If signal and echo_times have different lengths, or if
+            both or neither of ``magnetic_field_tesla`` and
+            ``imaging_frequency_mhz`` are given, or the value is not positive.
 
     Example:
         ```python
@@ -542,18 +648,19 @@ def fit_multiecho_thermometry(
             f"echo_times length ({len(echo_times)})"
         )
         raise ValueError(msg)
+    larmor_hz = _larmor_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz)
 
     if method == "single":
         popt, pcov, r_squared_val = _fit_thermometry(echo_times, signal, df_init)
         df = popt[4]
-        temperature = float(calculate_temperature_from_df(df, magnetic_field_tesla))
+        temperature = float(_temperature_from_larmor(df, larmor_hz))
 
         # Calculate uncertainty from covariance matrix
         param_uncertainties = np.sqrt(np.diag(pcov))
         df_uncert = param_uncertainties[4]
         df_uncertainty = df_uncert if not np.isnan(df_uncert) else np.nan
-        temp_uncertainty = calculate_temperature_uncertainty(
-            df_uncertainty, magnetic_field_tesla
+        temp_uncertainty = _temperature_uncertainty_from_larmor(
+            df_uncertainty, larmor_hz
         )
 
         return MultiEchoResult(
@@ -590,7 +697,7 @@ def fit_multiecho_thermometry(
             )
 
             df = popt[4]
-            temp = float(calculate_temperature_from_df(df, magnetic_field_tesla))
+            temp = float(_temperature_from_larmor(df, larmor_hz))
 
             temperatures_list.append(temp)
             r_squared_list.append(r_squared_val)
@@ -700,11 +807,13 @@ def fit_multiecho_thermometry_image(
     signal: NDArray[np.floating],
     segmentation: NDArray[np.floating],
     echo_times: NDArray[np.floating],
-    magnetic_field_tesla: float,
+    magnetic_field_tesla: float | None = None,
     method: RegionAnalysisMethod = "regionwise",
     n_bootstrap: int = 100,
     r_squared_threshold: float = R_SQUARED_THRESHOLD,
     df_init: DfInitMethod = "multistart",
+    *,
+    imaging_frequency_mhz: float | None = None,
 ) -> tuple[NDArray[np.floating], list[RegionThermometryResult]]:
     r"""Fit multi-echo thermometry over a segmented image volume.
 
@@ -739,6 +848,9 @@ def fit_multiecho_thermometry_image(
             ``mean_fitted_params`` and to bootstrap summaries.
         df_init: Frequency starting-value strategy — ``"multistart"`` (default),
             ``"fixed"`` or ``"lombscargle"``. See :data:`DfInitMethod`.
+        imaging_frequency_mhz: Scanner centre frequency $f_0 = \gamma B_0$ in
+            MHz (DICOM ImagingFrequency), used in place of
+            ``magnetic_field_tesla``. Give exactly one of the two.
 
     Returns:
         A tuple ``(temperature_map, results)`` where ``temperature_map`` is a 3D
@@ -748,7 +860,9 @@ def fit_multiecho_thermometry_image(
 
     Raises:
         ValueError: If the array dimensions or echo-time length are inconsistent,
-            or if ``method`` is not recognised.
+            if ``method`` is not recognised, or if both or neither of
+            ``magnetic_field_tesla`` and ``imaging_frequency_mhz`` are given, or
+            the value is not positive.
     """
     signal = np.asarray(signal, dtype=np.float64)
     segmentation = np.asarray(segmentation)
@@ -778,6 +892,7 @@ def fit_multiecho_thermometry_image(
             "'regionwise_bootstrap'."
         )
         raise ValueError(msg)
+    larmor_hz = _larmor_frequency_hz(magnetic_field_tesla, imaging_frequency_mhz)
 
     n_echoes = signal.shape[-1]
     n_params = 6
@@ -817,11 +932,9 @@ def fit_multiecho_thermometry_image(
             )
             df = float(popt[4])
             df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
-            region_temperature = float(
-                calculate_temperature_from_df(df, magnetic_field_tesla)
-            )
-            region_uncertainty = calculate_temperature_uncertainty(
-                df_uncertainty, magnetic_field_tesla
+            region_temperature = float(_temperature_from_larmor(df, larmor_hz))
+            region_uncertainty = _temperature_uncertainty_from_larmor(
+                df_uncertainty, larmor_hz
             )
             temperature_map[region_mask] = region_temperature
 
@@ -840,11 +953,9 @@ def fit_multiecho_thermometry_image(
                 )
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
-                voxel_temperature = float(
-                    calculate_temperature_from_df(df, magnetic_field_tesla)
-                )
-                voxel_uncertainty = calculate_temperature_uncertainty(
-                    df_uncertainty, magnetic_field_tesla
+                voxel_temperature = float(_temperature_from_larmor(df, larmor_hz))
+                voxel_uncertainty = _temperature_uncertainty_from_larmor(
+                    df_uncertainty, larmor_hz
                 )
                 temperature_map[i, j, k] = voxel_temperature
 
@@ -884,12 +995,10 @@ def fit_multiecho_thermometry_image(
                 df = float(popt[4])
                 df_uncertainty = float(np.sqrt(np.diag(pcov))[4])
                 temperature_values_list.append(
-                    float(calculate_temperature_from_df(df, magnetic_field_tesla))
+                    float(_temperature_from_larmor(df, larmor_hz))
                 )
                 uncertainty_values_list.append(
-                    calculate_temperature_uncertainty(
-                        df_uncertainty, magnetic_field_tesla
-                    )
+                    _temperature_uncertainty_from_larmor(df_uncertainty, larmor_hz)
                 )
                 fitted_params_list.append(popt)
                 signal_values_list.append(region_signal)

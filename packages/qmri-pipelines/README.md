@@ -35,9 +35,11 @@ for region in report.regions:
     print(f"region {region.region_id}: {region.temperature:.2f} °C")
 ```
 
-The magnetic field strength is read from a JSON sidecar
-(`ImagingFrequency` or `MagneticFieldStrength`) unless `magnetic_field_tesla`
-is supplied explicitly.
+The field is read from a JSON sidecar (`ImagingFrequency` or
+`MagneticFieldStrength`) unless `imaging_frequency_mhz` or
+`magnetic_field_tesla` is supplied explicitly. Prefer the centre frequency
+(`ImagingFrequency`, MHz): a Siemens "3 T" scanner runs at about 2.89 T, and a
+nominal 3.0 T reads about 6 °C warm.
 
 The same pipeline is exposed on the command line via
 [`qmri-cli`](https://github.com/gold-standard-phantoms/qmri):
