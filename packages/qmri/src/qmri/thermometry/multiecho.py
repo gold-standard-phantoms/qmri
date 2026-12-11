@@ -25,6 +25,24 @@ Theory:
 
     $$T[°C] = 193.35 - 1.02 \times 10^8 \cdot \frac{|\Delta f_{12}|}{\gamma B_0}$$
 
+Uncertainty:
+    The ``temperature_uncertainty`` returned by this module is found from
+    scatter in the data (the echo residuals, or the spread between voxels for
+    ``regionwise_bootstrap``): a Type A evaluation in the terms of the GUM
+    (JCGM 100:2008, clauses 2.3.2 and 4.2), with coverage factor k = 1. It is
+    one component of the uncertainty of the temperature, not the combined
+    uncertainty. It misses effects that are common to the whole measurement:
+    the calibration relation (no uncertainty is published for its
+    coefficients, and other published calibrations differ from it by up to
+    about 1 K at 10-25 °C), the centre-frequency value γB₀ (about 6 K if a
+    nominal 3.0 T is supplied for a 2.89 T scanner), readout and slice
+    chemical-shift displacement, partial volume in small capillaries, and
+    water in the ethylene glycol, which is expected to make a sample read
+    warm. These are components from systematic effects (GUM clause 2.2.3,
+    Note 3); a combined standard uncertainty (clause 2.3.4) would include them,
+    and this module does not compute one. See the user guide, "What the ±
+    covers", for their sizes.
+
 References:
     .. [1] Sprinkhuizen, S.M., Bakker, C.J.G. and Bartels, L.W. (2010),
            Absolute MR thermometry using time-domain analysis of multi-gradient-echo
@@ -224,12 +242,17 @@ def calculate_temperature_uncertainty(
 
     $$u(T) = \frac{1.02 \times 10^8 \cdot u(\Delta f)}{\gamma \cdot B_0}$$
 
+    Only the uncertainty of Δf is propagated; the calibration relation and
+    ``magnetic_field_tesla`` are treated as exact. See the user guide, "What
+    the ± covers".
+
     Args:
         df_uncertainty: Uncertainty in frequency difference (Hz).
         magnetic_field_tesla: Magnetic field strength in Tesla.
 
     Returns:
-        Uncertainty in temperature (°C).
+        The part of the temperature uncertainty (°C) that comes from
+        ``df_uncertainty``.
 
     Example:
         ```python
@@ -440,9 +463,10 @@ class MultiEchoResult:
 
     Attributes:
         temperature: Estimated temperature in degrees Celsius.
-        temperature_uncertainty: Uncertainty in temperature (°C).
-            For single fits, from covariance matrix.
-            For bootstrap fits, from standard deviation of bootstrap samples.
+        temperature_uncertainty: Standard uncertainty (°C, k = 1) from the fit:
+            for single fits, from the covariance matrix; for bootstrap fits,
+            the standard deviation over echo resamples. A GUM Type A component
+            only (user guide: "What the ± covers").
         df: Fitted frequency difference in Hz.
         r_squared: Coefficient of determination (R²) of the fit.
             For bootstrap, this is the mean R² across samples.
@@ -651,11 +675,16 @@ class RegionThermometryResult:
             the region methods it is the temperature of the (mean-signal) fit, or
             the mean across bootstrap samples passing the R² threshold.
         temperature_uncertainty: Standard uncertainty (coverage factor
-            ``coverage_factor``) of ``temperature`` in °C.
+            ``coverage_factor``) of ``temperature`` in °C, from the fit: a GUM
+            Type A component only (user guide: "What the ± covers"). For
+            ``voxelwise`` it combines the per-voxel values and does not grow
+            when voxels disagree; for ``regionwise_bootstrap`` it is the
+            standard deviation over voxel resamples.
         coverage_factor: Coverage factor k for ``temperature_uncertainty`` (k=1).
         temperature_values: Temperature estimate from each individual fit (°C).
         temperature_uncertainty_values: Per-fit standard uncertainty in °C,
-            derived from the fitted Δf covariance.
+            derived from the fitted Δf covariance (fit scatter only, as for
+            ``temperature_uncertainty``).
         r_squared: Coefficient of determination R² for each individual fit.
         fitted_params: Fitted parameters per fit, shape ``(n_fits, 6)``.
         mean_fitted_params: Mean of ``fitted_params`` over fits passing the R²

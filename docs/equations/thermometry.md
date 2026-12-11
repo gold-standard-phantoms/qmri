@@ -270,7 +270,21 @@ $$
 u(T) = \frac{1.02 \times 10^8 \cdot u(\Delta f_{12})}{\gamma \cdot B_0}
 $$
 
-Where $u(\Delta f_{12})$ is the uncertainty in the fitted frequency difference.
+Where $u(\Delta f_{12})$ is the standard uncertainty of the fitted frequency
+difference, taken from the fit covariance (or, for the bootstrap methods, the
+temperature's standard deviation over resamples is used instead).
+
+This is a Type A evaluation in the terms of the GUM (JCGM 100:2008, clauses
+2.3.2 and 4.2; 4.2.5 for a least-squares fit): it is found from scatter in the
+data, and it is one component of the uncertainty of the temperature. It treats
+the calibration relation and $B_0$ as exact. Effects that bias the temperature
+without adding scatter are left out: the uncertainty of the calibration
+relation, the value used for the centre frequency $\gamma B_0$, readout and
+slice chemical-shift displacement, partial volume, and water in the ethylene
+glycol. A combined standard uncertainty (GUM clause 2.3.4) would include these
+components from systematic effects as well (clause 2.2.3, Note 3); qmri does not
+compute one. The sizes that are known are set out in the user guide,
+[What the "±" covers](../user-guide/thermometry.md#what-the-covers).
 
 ### Fitting Methodology
 

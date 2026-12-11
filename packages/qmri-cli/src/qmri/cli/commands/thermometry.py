@@ -118,6 +118,10 @@ def multiecho(
     field strength is read from a JSON sidecar (``ImagingFrequency`` or
     ``MagneticFieldStrength``) unless ``--field-strength`` is given.
 
+    The "±" printed for each region comes from scatter in the data (a GUM
+    Type A evaluation). It is one component of the uncertainty of the
+    temperature; see the user guide, "What the ± covers".
+
     \b
     Examples:
         # Single multi-echo image, region-wise fit

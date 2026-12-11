@@ -284,6 +284,12 @@ from a JSON sidecar next to the first input image, using `ImagingFrequency`
 - A temperature-map NIfTI (°C) co-located with the segmentation.
 - A JSON report with per-region temperatures, uncertainties and fit parameters.
 
+The "±" printed for each region, and the `temperature_uncertainty` in the JSON
+report, comes from scatter in the data (a Type A evaluation in GUM terms). It is
+one component of the uncertainty of the temperature and leaves out effects
+common to the whole measurement, some of which can be larger. See
+[What the "±" covers](user-guide/thermometry.md#what-the-covers).
+
 #### Examples
 
 ```bash
