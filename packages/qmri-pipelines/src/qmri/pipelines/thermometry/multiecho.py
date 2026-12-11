@@ -62,11 +62,8 @@ class MultiEchoThermometryReport:
             ``regionwise_bootstrap``).
         echo_times: All echo times in seconds, concatenated and sorted ascending.
         regions: Per-region results, one per non-empty segmentation label.
-            Each region's ``temperature_uncertainty`` is the scatter of the fit
-            under measurement noise only (a GUM Type A evaluation); it leaves
-            out the calibration relation, the centre-frequency value,
-            chemical-shift displacement, partial volume and water in the
-            ethylene glycol. See the user guide, "What the ± covers".
+            Each region's ``temperature_uncertainty`` is a GUM Type A
+            component only; see the user guide, "What the ± covers".
         acquisition_date_time: Acquisition date/time string per input image
             (``"Unknown"`` when no sidecar metadata was found).
         processing_date: Local date/time the pipeline finished.

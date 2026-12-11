@@ -118,11 +118,9 @@ def multiecho(
     field strength is read from a JSON sidecar (``ImagingFrequency`` or
     ``MagneticFieldStrength``) unless ``--field-strength`` is given.
 
-    The "±" printed for each region is the scatter of the fit under
-    measurement noise only (a GUM Type A evaluation). It leaves out the
-    calibration relation, the centre-frequency value, readout and slice
-    chemical-shift displacement, partial volume and water in the ethylene
-    glycol, any of which can be larger.
+    The "±" printed for each region comes from scatter in the data (a GUM
+    Type A evaluation). It is one component of the uncertainty of the
+    temperature; see the user guide, "What the ± covers".
 
     \b
     Examples:

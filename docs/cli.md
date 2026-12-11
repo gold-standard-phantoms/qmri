@@ -285,10 +285,9 @@ from a JSON sidecar next to the first input image, using `ImagingFrequency`
 - A JSON report with per-region temperatures, uncertainties and fit parameters.
 
 The "±" printed for each region, and the `temperature_uncertainty` in the JSON
-report, is the scatter of the fit under measurement noise only (a Type A
-evaluation in GUM terms). It leaves out the calibration relation, the
-centre-frequency value, readout and slice chemical-shift displacement, partial
-volume and water in the ethylene glycol, any of which can be larger. See
+report, comes from scatter in the data (a Type A evaluation in GUM terms). It is
+one component of the uncertainty of the temperature and leaves out effects
+common to the whole measurement, some of which can be larger. See
 [What the "±" covers](user-guide/thermometry.md#what-the-covers).
 
 #### Examples

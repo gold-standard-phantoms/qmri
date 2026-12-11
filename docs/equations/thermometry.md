@@ -274,9 +274,10 @@ Where $u(\Delta f_{12})$ is the standard uncertainty of the fitted frequency
 difference, taken from the fit covariance (or, for the bootstrap methods, the
 temperature's standard deviation over resamples is used instead).
 
-This propagates only the scatter of the fit under measurement noise: a Type A
-evaluation in the terms of the GUM (JCGM 100:2008, clauses 2.3.2 and 4.2). It
-treats the calibration relation and $B_0$ as exact. Effects that shift Δf
+This is a Type A evaluation in the terms of the GUM (JCGM 100:2008, clauses
+2.3.2 and 4.2; 4.2.5 for a least-squares fit): it is found from scatter in the
+data, and it is one component of the uncertainty of the temperature. It treats
+the calibration relation and $B_0$ as exact. Effects that bias the temperature
 without adding scatter are left out: the uncertainty of the calibration
 relation, the value used for the centre frequency $\gamma B_0$, readout and
 slice chemical-shift displacement, partial volume, and water in the ethylene

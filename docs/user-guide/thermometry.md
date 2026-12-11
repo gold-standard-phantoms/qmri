@@ -210,37 +210,52 @@ temperatures, uncertainties, R² values and fitted parameters, plus a
 ### What the "±" covers
 
 The `temperature_uncertainty` that qmri reports, which the CLI prints as "±" and
-the pipeline writes to its JSON report, is **the scatter of the fitted
-temperature under measurement noise, and nothing else**. It is a standard
-uncertainty (coverage factor k = 1) found by statistical analysis of the data:
-in the terms of the GUM [4], a Type A evaluation (clauses 2.3.2 and 4.2). It is
-not the uncertainty of the temperature.
+the pipeline writes to its JSON report, is a standard uncertainty (coverage
+factor k = 1) found from scatter in the data: in the terms of the GUM [4], a
+Type A evaluation (clauses 2.3.2 and 4.2; clause 4.2.5 for a least-squares fit).
+The scatter is that of the echoes about the fitted curve or, for
+`regionwise_bootstrap`, the spread between voxels. It is one component of the
+uncertainty of the temperature, not the combined uncertainty.
+
+Type A does not mean "random only" (GUM clause 3.3.3). The spread between voxels
+includes real temperature differences and effects that vary across the region,
+and a poor fit enlarges the covariance "±". What the "±" misses is any effect
+that is common to the whole measurement.
 
 How it is found depends on the method:
 
 | Where | How the "±" is found | What makes it larger |
 |-------|----------------------|----------------------|
 | `fit_multiecho_thermometry(method="single")`, `regionwise` | Standard error of Δf from the fit covariance, converted to temperature | Scatter of the echoes about the fitted curve |
-| `voxelwise` | Inverse-variance combination of the per-voxel values above | Each voxel's echo scatter. It does not grow when voxels disagree with each other |
+| `voxelwise` | Inverse-variance combination of the per-voxel values above, which assumes the voxels are independent | Each voxel's echo scatter. It does not grow when voxels disagree with each other, and interpolated or zero-filled data make it smaller still |
 | `regionwise_bootstrap` | Standard deviation of the temperatures fitted to resampled sets of voxels | Scatter between the voxels of the region |
 | `fit_multiecho_thermometry(method="bootstrap")` | Standard deviation of the temperatures fitted to resampled sets of echoes | Scatter of the echoes |
 
 An effect that shifts every echo, or every voxel, in the same way does not show
-up as scatter, so it cannot make the "±" larger. The "±" therefore leaves out:
+up as scatter, so it does not make the "±" larger. (Partial volume can enlarge it
+a little through a poorer fit, but not by enough to account for the shift it
+causes.) The "±" therefore leaves out:
 
 1.  **The calibration relation.** No uncertainty is published for the
     coefficients of the relation qmri uses to turn Δf into temperature, and
-    other published calibrations of ethylene glycol differ from it. At 10–25 °C
-    they read 0.1–1.3 K warmer: Van Geet's relation [3] by 0.09–0.15 K, a
-    relation by Neuman quoted in the same paper by 0.89–0.97 K, and a straight
-    line fitted to the glycol data of Raiford et al. [2] by 1.16–1.29 K. Van
-    Geet's and Raiford et al.'s measurements start at 310 K and 303 K, so at
-    phantom temperatures they are extrapolations.
+    other published calibrations of ethylene glycol differ from it by up to
+    about 1 K at 10–25 °C. Van Geet's relation [3] reads 0.09–0.15 K warmer,
+    and a relation by Neuman quoted in the same paper 0.89–0.97 K warmer. A
+    straight line fitted to the glycol data of Raiford et al. [2] reads
+    anywhere from 0.5 K colder to 1.3 K warmer, depending on which of their
+    points are fitted; at five of their six measured temperatures, qmri's
+    relation agrees with their thermocouple to within 1 K. Van Geet's and
+    Raiford et al.'s measurements start at 310 K and 303 K, so at phantom
+    temperatures they are extrapolations.
 
 2.  **The centre-frequency value.** The temperature depends on the proton
     frequency $f_0 = \gamma B_0$ that is supplied (or read from the sidecar). A
-    relative error $\varepsilon$ in $f_0$ moves the temperature by
-    $(193.35 - T)\,\varepsilon$ kelvin, about 1.7 K for a 1 % error at 20 °C.
+    relative error $\varepsilon$ in $f_0$ moves the temperature by about
+    $(193.35 - T)\,\varepsilon$ kelvin, and an $f_0$ that is too high reads
+    warm: about 1.7 K for a 1 % error at 20 °C. Supplying a nominal 3.0 T for a
+    scanner whose field is 2.89 T is a 3.8 % error and reads about 6.4 K warm,
+    the largest term here. Read from `ImagingFrequency`, the error is at the
+    parts-per-million level and the term is negligible.
 
 3.  **Readout chemical-shift displacement.** The image places each resonance by
     its frequency, so the OH and CH₂ signals are displaced from each other along
@@ -248,28 +263,38 @@ up as scatter, so it cannot make the "±" larger. The "±" therefore leaves out:
     bandwidth per pixel. Where $B_0$ varies along the readout, the two signals in
     a voxel come from points at slightly different fields, and the beat
     frequency changes by about $G\,\Delta f / \mathrm{BW}$, where $G$ is the
-    $B_0$ gradient along the readout in Hz per pixel. The temperature bias is
+    $B_0$ gradient along the readout in Hz per pixel. Since
+    $1.02 \times 10^8 \, \Delta f / f_0 = 193.35 - T$, the temperature bias is
 
-    $$\delta T \approx \frac{1.02 \times 10^8}{f_0} \cdot \frac{G \, \Delta f}{\mathrm{BW}}$$
+    $$\delta T \approx (193.35 - T) \cdot \frac{G}{\mathrm{BW}}$$
 
-    It grows with the field gradient across the displacement and falls as the
-    bandwidth rises, so it depends on the shim and the protocol. As a worked
-    example with **assumed** values: at 3 T and 20 °C, Δf is about 217 Hz; a
-    bandwidth of 500 Hz per pixel displaces the resonances by 0.43 pixel, and
-    a gradient of 1 Hz per pixel then gives a bias of about 0.35 K. Halving
-    the bandwidth doubles it. The two resonances are also excited in slightly
-    displaced slices, which adds a similar bias through the slice. qmri
-    corrects neither.
+    which has the same form as the centre-frequency term and does not depend on
+    field strength. It grows with the field gradient and falls as the bandwidth
+    rises, so it depends on the shim and the protocol. Its sign depends on the
+    direction of the gradient relative to the readout. The formula assumes
+    monopolar readouts; with bipolar multi-echo readouts the displacement
+    alternates between odd and even echoes. As a worked example with
+    **assumed** values: at 20 °C, a bandwidth of 500 Hz per pixel and a
+    gradient of 1 Hz per pixel give a bias of about 0.35 K (at 3 T the
+    resonances are 0.43 pixel apart). Halving the bandwidth doubles it.
+
+    In 2D slice-selective acquisitions the two resonances are also excited in
+    slightly displaced slices, which adds a bias of about
+    $(193.35 - T) \cdot G_\mathrm{slice} / \mathrm{BW}_\mathrm{RF}$, where
+    $G_\mathrm{slice}$ is the change in $B_0$ across one slice thickness (Hz)
+    and $\mathrm{BW}_\mathrm{RF}$ is the bandwidth of the excitation pulse.
+    3D acquisitions have no slice displacement. qmri corrects neither term.
 
 4.  **Partial volume.** Small capillaries can be only one or two voxels across.
-    A voxel that also holds the surrounding fluid adds a water signal that the
-    two-resonance model does not include, and the fit moves Δf to absorb it.
-    The size depends on the water fraction and is not quantified here.
+    A voxel that also holds the surrounding fluid adds any proton signal from
+    that fluid, which the two-resonance model does not include, and the fit
+    moves Δf to absorb it. The size depends on the fraction of fluid in the
+    voxel and is not quantified here.
 
-5.  **Water in the ethylene glycol.** Water exchanges with the OH protons and
-    reduces Δf, as warming does, so a sample that has taken up water reads
-    warm. One Δf cannot tell the two apart, and no published measurement gives
-    the size of the effect.
+5.  **Water in the ethylene glycol.** Water exchanges with the OH protons and is
+    expected to reduce Δf, as warming does, so a sample that has taken up water
+    would read warm. One Δf cannot tell the two apart. We have found no
+    published measurement of the size of the effect.
 
 ![The fit "±" beside the terms it leaves out](img/thermometry-uncertainty-budget.png)
 
@@ -278,17 +303,38 @@ up as scatter, so it cannot make the "±" larger. The "±" therefore leaves out:
 20 °C, 48 echoes from 1 to 48 ms, noise standard deviation 1 % of the
 first-echo signal), fitted with `fit_multiecho_thermometry`; the standard
 deviation of the fitted temperatures agrees with it (0.12 K). One fit in the
-1000 converged to a wrong frequency alias and is left out. The calibration bar
-spans the differences listed above; the readout bar is the worked example, with
-assumed values. Water content and partial volume have no published size. Made by
+1000 converged to a wrong frequency alias and is left out: it read −432 °C with
+a "±" of 0.11 K and an R² of 0.999, so the "±" also says nothing about whether
+a fit chose the right alias. The calibration bar spans the differences listed
+above (VG: Van Geet; N: Neuman; R: the range of Raiford lines); the
+centre-frequency arrow is the 2.89 T case, off the scale; the readout bar is
+the worked example, with assumed values. Made by
 `scripts/thermometry_uncertainty_budget.py`.*
 
-Systematic effects contribute to the uncertainty of a result as much as random
-ones do (GUM clause 2.2.3, Note 3), and a combined standard uncertainty (clause
-2.3.4) would include them alongside the fit term. qmri does not compute a
-combined uncertainty. Read the "±" as one component, often not the largest,
-and do not use it on its own to judge whether two temperatures differ or
-whether a reading agrees with a probe.
+#### Comparing temperatures
+
+Systematic effects also contribute to the uncertainty of a result (GUM clause
+2.2.3, Note 3), and a combined standard uncertainty (clause 2.3.4) would include
+them alongside the fit term. qmri does not compute a combined uncertainty.
+Whether the "±" is the right yardstick depends on the comparison:
+
+- **Repeat readings of the same vial, on the same scanner with the same
+  protocol**, share the calibration and centre-frequency errors almost exactly.
+  The fit "±", together with the scan-to-scan repeatability, is the right
+  yardstick for a change between them.
+- **Different vials or positions, different scanners, or a comparison with a
+  probe** do not share the systematic terms. The "±" alone understates the
+  uncertainty of the difference, often by more than its own size.
+
+To make an absolute reading as good as it can be:
+
+- supply the centre frequency (`ImagingFrequency`) rather than a nominal field
+  strength;
+- use a high readout bandwidth and a good shim;
+- keep the ethylene glycol sealed;
+- for a stated uncertainty, either check against a calibrated probe, or build a
+  budget, for example treating the spread of the published calibrations as a
+  rectangular Type B component (GUM clause 4.3.7).
 
 ## End-to-End Pipeline
 
@@ -352,7 +398,7 @@ qmri thermometry multiecho echo_block_1.nii.gz echo_block_2.nii.gz \
 
 3. Van Geet, A.L. "Calibration of the methanol and glycol nuclear magnetic resonance thermometers with a static thermistor probe." Anal. Chem. 40(14):2227-2229, 1968. <https://doi.org/10.1021/ac50158a064>
 
-4. JCGM 100:2008. *Evaluation of measurement data — Guide to the expression of uncertainty in measurement* (GUM). Joint Committee for Guides in Metrology, 2008.
+4. JCGM 100:2008. *Evaluation of measurement data — Guide to the expression of uncertainty in measurement* (GUM). Joint Committee for Guides in Metrology, 2008. <https://www.bipm.org/en/committees/jc/jcgm/publications>
 
 ---
 
